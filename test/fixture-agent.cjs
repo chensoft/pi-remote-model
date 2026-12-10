@@ -1,0 +1,350 @@
+// A deterministic ACP agent for exercising the client, peer, and MCP round trip.
+const { createInterface } = require('node:readline');
+const assert = require('node:assert/strict');
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+if (process.argv.includes('--version')) {
+  console.log('1.5.27');
+  process.exit(0);
+}
+const chunk = (text) =>
+  send({
+    method: 'session/update',
+    params: {
+      sessionId: 'test',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+    },
+  });
+async function* eventMessages(response) {
+  let buffer = '';
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    const events = buffer.split('\n\n');
+    buffer = events.pop();
+    for (const event of events) {
+      const data = event.split('\n').find((line) => line.startsWith('data: {'));
+      if (data) yield JSON.parse(data.slice(6));
+    }
+  }
+}
+let server,
+  configOptions,
+  model = 'small',
+  receivedToolResult = false;
+async function handle(m) {
+  let result;
+  switch (m.method) {
+    case 'initialize':
+      result = {
+        protocolVersion: 1,
+        agentCapabilities: { mcpCapabilities: { http: true } },
+        agentInfo: { name: 'Fixture' },
+      };
+      break;
+    case 'session/new':
+      server = m.params.mcpServers[0].url;
+      result = {
+        sessionId: 'test',
+        configOptions: [
+          {
+            type: 'select',
+            id: 'model',
+            currentValue: 'small',
+            options: [
+              { value: 'small', name: 'Small' },
+              { value: 'large', name: 'Large' },
+            ],
+          },
+        ],
+      };
+      if (process.env.FIXTURE_CATALOG) {
+        const models = JSON.parse(process.env.FIXTURE_CATALOG);
+        if (models === null) delete result.configOptions;
+        else result.configOptions[0].options = models;
+      }
+      configOptions = result.configOptions;
+      break;
+    case 'session/set_config_option':
+      if (model === m.params.value) throw new Error('Model was redundantly selected');
+      model = m.params.value;
+      configOptions[0].currentValue = model;
+      result = { configOptions };
+      break;
+    case 'session/prompt': {
+      if (process.env.FIXTURE_PROMPT_LOG)
+        fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
+      const prompt = m.params.prompt.at(-1)?.text;
+      if (process.env.FIXTURE_ROUTED && model === 'small') {
+        chunk('Continued on ' + model);
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Replay tool history') {
+        const prefix = 'Previous Pi conversation (completed history):\n';
+        const history = m.params.prompt.find((b) => b.text?.startsWith(prefix));
+        chunk(history.text.slice(prefix.length));
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Which model?') {
+        chunk('Using model ' + model);
+        result = { stopReason: 'end_turn' };
+        if (process.env.FIXTURE_USAGE) result.usage = JSON.parse(process.env.FIXTURE_USAGE);
+        break;
+      }
+      if (model !== 'large') throw new Error('Pi model choice was not applied');
+      if (prompt === 'Close ACP output' || prompt === 'Finish then close ACP output') {
+        if (prompt.startsWith('Finish')) send({ id: m.id, result: { stopReason: 'end_turn' } });
+        process.stdout.end(() => {
+          try {
+            fs.closeSync(1);
+          } catch (error) {
+            if (error.code !== 'EBADF') throw error;
+          }
+        });
+        setTimeout(() => process.exit(8), 30000);
+        return;
+      }
+      if (prompt === 'Stream ACP output') {
+        for (const update of JSON.parse(process.env.FIXTURE_OUTPUT)) {
+          send({ method: 'session/update', params: { sessionId: 'test', update } });
+        }
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Remote cancellation' || prompt === 'Remote refusal') {
+        result = {
+          stopReason: prompt === 'Remote cancellation' ? 'cancelled' : 'refusal',
+          usage: { inputTokens: 20, outputTokens: 5, totalTokens: 25 },
+        };
+        break;
+      }
+      if (prompt === 'Exit with inherited pipes' || prompt === 'Start a background worker') {
+        const background = prompt === 'Start a background worker';
+        const descendant = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+          detached: background,
+          stdio: background ? 'ignore' : 'inherit',
+        });
+        descendant.unref();
+        fs.writeFileSync(
+          path.join(process.env.REMOTE_MODEL_TEST_DIR, 'descendant.pid'),
+          String(descendant.pid),
+        );
+        fs.writeFileSync(path.join(process.env.REMOTE_MODEL_TEST_DIR, 'scratch'), process.cwd());
+        if (background) {
+          result = { stopReason: 'end_turn' };
+          break;
+        }
+        fs.writeSync(2, 'Sign in to the fixture agent to continue.\n');
+        process.exit(4);
+      }
+      if (prompt === 'Split quotation' || prompt === 'Weekly quota') {
+        if (prompt === 'Split quotation') chunk('The example reads:');
+        chunk('\n⚠ Exceeded your ');
+        chunk('weekly quota\n');
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (['Quota failure', 'Quota recovered', 'Quoted warning'].includes(prompt)) {
+        chunk(
+          prompt === 'Quoted warning'
+            ? 'Example warning: ⚠ You have exhausted your quota'
+            : '\n⚠ You have exhausted your quota\n',
+        );
+        if (prompt === 'Quota recovered') chunk('Recovered and finished.');
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (m.params.prompt.some((block) => block.text === 'Follow up')) {
+        chunk(
+          receivedToolResult
+            ? 'Follow-up received after the tool result in the same session.'
+            : 'Lost original tool session.',
+        );
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (['Cancel write', 'Disconnect write', 'Cancel running command'].includes(prompt)) {
+        const running = prompt === 'Cancel running command';
+        const controller = new AbortController();
+        const request = fetch(server, {
+          method: 'POST',
+          signal: controller.signal,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'write-request',
+            method: 'tools/call',
+            params: running
+              ? {
+                  name: 'bash',
+                  arguments: { command: 'echo $$ > started.txt; exec sleep 30' },
+                }
+              : { name: 'write', arguments: { path: 'cancelled.txt', content: 'unexpected' } },
+          }),
+        })
+          .then((r) => r.json())
+          .catch((e) => ({ error: { message: e.message } }));
+        const gate = path.join(process.env.REMOTE_MODEL_TEST_DIR, running ? 'started.txt' : 'release');
+        while (!fs.existsSync(gate)) await delay(10);
+        if (prompt !== 'Disconnect write') {
+          await fetch(server, {
+            method: 'POST',
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'notifications/cancelled',
+              params: { requestId: 'write-request' },
+            }),
+          });
+        } else controller.abort();
+        await request;
+        fs.writeFileSync(gate + '.ack', 'cancelled');
+        chunk('Cancellation completed.');
+        if (process.env.FIXTURE_EXIT_AFTER_CANCEL) {
+          const completed = process.env.FIXTURE_EXIT_AFTER_CANCEL === 'completed';
+          if (completed) send({ id: m.id, result: { stopReason: 'end_turn' } });
+          process.stdout.end(() => process.exit(completed ? 0 : 4));
+          return;
+        }
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      let nextMcpId = 0;
+      const call = async (method, params) => {
+        const notification = method.startsWith('notifications/');
+        const r = await fetch(server, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'MCP-Protocol-Version': '2025-11-25',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: notification ? undefined : ++nextMcpId,
+            method,
+            params,
+          }),
+        });
+        if (notification) {
+          assert.equal(r.status, 202);
+          return;
+        }
+        return (await r.json()).result;
+      };
+      if (prompt === 'Inspect changed tools') {
+        const { capabilities } = await call('initialize', {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'fixture', version: '1' },
+        });
+        await call('notifications/initialized');
+        const available = await call('tools/list', {});
+        const transport = process.env.FIXTURE_TOOL_EVENTS;
+        const standalone =
+          transport === 'standalone'
+            ? await fetch(server, {
+                headers: { Accept: 'text/event-stream' },
+                signal: AbortSignal.timeout(5000),
+              })
+            : undefined;
+        const read = await fetch(server, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: transport === 'json' ? 'application/json' : 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 'read-file',
+            method: 'tools/call',
+            params: { name: 'read', arguments: { path: 'marker.txt' } },
+          }),
+        });
+        const events = [];
+        if (read.headers.get('content-type')?.startsWith('application/json')) {
+          assert.equal((await read.json()).result.isError, false);
+          if (standalone?.ok) {
+            for await (const message of eventMessages(standalone)) {
+              events.push(message);
+              break;
+            }
+          }
+        } else {
+          assert.equal(standalone, undefined, 'A tool update should use only one stream');
+          for await (const message of eventMessages(read)) events.push(message);
+          const response = events.pop();
+          assert.equal(response.id, 'read-file');
+          assert.equal(response.result.isError, false);
+        }
+        let cached = available;
+        if (transport === 'json') {
+          assert.equal(read.headers.get('content-type'), 'application/json');
+          cached = await call('tools/list', {});
+        } else if (capabilities.tools.listChanged) {
+          assert.deepEqual(events, [{ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }]);
+          cached = await call('tools/list', {});
+        }
+        const listed = cached.tools.some((tool) => tool.name === 'ls')
+          ? await call('tools/call', { name: 'ls', arguments: { path: '.' } })
+          : undefined;
+        chunk(
+          JSON.stringify({
+            before: available.tools.map((t) => t.name),
+            after: cached.tools.map((t) => t.name),
+            listing: listed?.content,
+          }),
+        );
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      const available = await call('tools/list', {});
+      if (!available.tools.some((t) => t.name === 'read')) throw new Error('Pi read tool was not advertised');
+      if (prompt === 'Inspect image result') {
+        const read = await call('tools/call', { name: 'read', arguments: { path: 'marker.png' } });
+        chunk(JSON.stringify(read));
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Inspect updated instructions') {
+        const results = [];
+        for (let i = 0; i < 3; i++) {
+          results.push(await call('tools/call', { name: 'read', arguments: { path: 'marker.txt' } }));
+        }
+        chunk(JSON.stringify(results));
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      const wantsWrite = m.params.prompt.at(-1)?.text === 'Write the marker';
+      const read = await call(
+        'tools/call',
+        wantsWrite
+          ? { name: 'write', arguments: { path: 'generated.txt', content: 'This write needs approval' } }
+          : { name: 'read', arguments: { path: 'marker.txt' } },
+      );
+      receivedToolResult = !read.isError;
+      const text = read.content.map((b) => b.text).join('');
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'test',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Local tool returned ' + text },
+          },
+        },
+      });
+      result = { stopReason: 'end_turn', usage: { inputTokens: 12, outputTokens: 5 } };
+      break;
+    }
+    default:
+      throw new Error('Unknown ACP request ' + m.method);
+  }
+  send({ id: m.id, result });
+}
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line);
+  handle(m).catch((e) => send({ id: m.id, error: { code: -32603, message: e.message } }));
+});

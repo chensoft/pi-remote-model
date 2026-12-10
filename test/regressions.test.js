@@ -1,0 +1,1113 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { profileKey, saveProfile, profilesIn } from '../lib/profiles.js';
+
+import { Connection } from '../lib/connection.js';
+
+const project = fileURLToPath(new URL('../', import.meta.url));
+const fixture = fileURLToPath(new URL('./fixture-agent.cjs', import.meta.url));
+const peer = {
+  host: 'peer',
+  driver: 'acp',
+  command: 'node',
+  args: [fixture],
+  hostname: hostname(),
+  models: [{ id: 'large', name: 'Large' }],
+};
+const posix = { skip: process.platform === 'win32' };
+
+async function setup(t, driver = 'acp') {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-bridge-regression-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const piDir = path.join(root, 'pi');
+  const peers = path.join(piDir, 'remote-model', 'peers');
+  const bin = path.join(root, 'bin');
+  await mkdir(bin);
+  await writeFile(
+    path.join(bin, 'ssh'),
+    '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+    { mode: 0o755 },
+  );
+  await writeFile(path.join(bin, 'agy'), '#!/usr/bin/env node\nrequire(' + JSON.stringify(fixture) + ');\n', {
+    mode: 0o755,
+  });
+  saveProfile(peers, driver === 'agy' ? { ...peer, driver, command: 'agy', args: [] } : peer);
+  return {
+    root,
+    peers,
+    env: {
+      ...process.env,
+      PATH: bin + path.delimiter + process.env.PATH,
+      PI_CODING_AGENT_DIR: piDir,
+      REMOTE_MODEL_TEST_DIR: root,
+    },
+  };
+}
+
+// Exercise actual Pi extension notifications, tool approvals and steering delivery.
+async function rpc(setup, initial, handle) {
+  const child = spawn(
+    'pi',
+    [
+      '-ne',
+      '-e',
+      project,
+      ...(setup.extension ? ['-e', setup.extension] : []),
+      '--no-session',
+      '--no-skills',
+      '--model',
+      setup.model || hostname() + '/large',
+      '--mode',
+      'rpc',
+    ],
+    { cwd: setup.root, env: setup.env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const done = new Promise((resolve) => child.once('close', resolve));
+  const timer = setTimeout(() => child.kill(), 15000);
+  let stderr = '';
+  child.stderr.on('data', (s) => {
+    stderr += s;
+  });
+  const send = (m) => child.stdin.write(JSON.stringify(m) + '\n');
+  try {
+    send(initial);
+    for await (const line of createInterface({ input: child.stdout })) {
+      const frame = JSON.parse(line);
+      if (frame.type === 'response' && !frame.success) throw new Error(frame.error);
+      const result = await handle(frame, send);
+      if (result !== undefined) return result;
+    }
+    throw new Error('Pi exited before expected response. ' + stderr);
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    child.kill();
+    await done;
+  }
+}
+function runPrompt(setup, message, handle) {
+  return rpc(setup, { type: 'prompt', message }, async (frame, send) => {
+    await handle?.(frame, send);
+    if (frame.type === 'agent_end') return frame.messages.filter((m) => m.role === 'assistant');
+  });
+}
+
+test('Pi keeps saved model IDs and exposes a distinct picker label for each SSH launch', posix, async (t) => {
+  const config = await setup(t);
+  const dev = { ...peer, host: 'dev@box', hostname: 'box', args: ['--profile', 'standard'] };
+  const prod = { ...dev, host: 'prod@box' };
+  const alt = { ...dev, args: ['--profile', 'alternate'] };
+  const profiles = [dev, prod, alt];
+  for (const profile of profiles) saveProfile(config.peers, profile);
+  const modelId = 'box/large';
+  const savedProvider = 'remote-' + profileKey(prod);
+  config.model = savedProvider + '/' + modelId;
+  await rpc(config, { type: 'get_available_models' }, (frame, send) => {
+    if (frame.type !== 'response') return;
+    if (frame.command === 'get_available_models') {
+      const models = frame.data.models.filter((m) => m.id === modelId);
+      assert.equal(models.length, profiles.length);
+      for (const p of profiles) {
+        const model = models.find((m) => m.provider === 'remote-' + profileKey(p));
+        assert.ok(model);
+        assert.ok(model.label.includes(p.host));
+        assert.ok(model.label.includes(p.args[1]));
+      }
+      assert.equal(new Set(models.map((m) => m.label)).size, profiles.length);
+      send({ type: 'get_state' });
+    } else if (frame.command === 'get_state') {
+      assert.equal(frame.data.model.provider, savedProvider);
+      assert.equal(frame.data.model.id, modelId);
+      return true;
+    }
+  });
+});
+
+const textOf = (messages) => messages.flatMap((m) => m.content.map((b) => b.text || '')).join('');
+
+async function assertProcessStopped(pidFile) {
+  const pid = (await readFile(pidFile, 'utf8')).trim();
+  assert.match(pid, /^[1-9]\d*$/);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      // A zombie has exited and only awaits reaping by its parent.
+      const state = execFileSync('ps', ['-p', pid, '-o', 'stat='], { encoding: 'utf8' }).trim();
+      if (state.startsWith('Z')) return;
+    } catch (error) {
+      if (error.status === 1) return;
+      throw error;
+    }
+    await delay(20);
+  }
+  assert.fail('Process ' + pid + ' is still running');
+}
+
+function configureRouting(config) {
+  saveProfile(config.peers, { ...peer, models: [...peer.models, { id: 'small', name: 'Small' }] });
+  config.model = 'fixture-router/auto';
+  config.extension = fileURLToPath(new URL('./routing-extension.js', import.meta.url));
+  config.env.FIXTURE_ROUTED = 'remote-' + profileKey(peer);
+  config.env.FIXTURE_HOSTNAME = peer.hostname;
+}
+
+for (const [prompt, routed] of [['Cancel write'], ['Disconnect write'], ['Cancel write', true]]) {
+  test(
+    prompt + ' while the local approval dialog is open' + (routed ? ' before switching models' : ''),
+    posix,
+    async (t) => {
+      const config = await setup(t);
+      if (routed) configureRouting(config);
+      let asked = false;
+      const messages = await runPrompt(config, prompt, async (frame, send) => {
+        if (frame.type !== 'extension_ui_request' || frame.method !== 'confirm') return;
+        asked = true;
+        const gate = path.join(config.root, 'release');
+        await writeFile(gate, 'cancel now');
+        for (let attempt = 0; attempt < 200; attempt++) {
+          if (
+            await access(gate + '.ack').then(
+              () => true,
+              () => false,
+            )
+          )
+            break;
+          await delay(10);
+        }
+        await access(gate + '.ack');
+        send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      });
+      assert.ok(asked);
+      if (routed) {
+        assert.equal(messages.at(-1).stopReason, 'error');
+        assert.match(messages.at(-1).errorMessage, /remote tool session ended/);
+      } else assert.match(textOf(messages), /Cancellation completed/);
+      await assert.rejects(access(path.join(config.root, 'cancelled.txt')), { code: 'ENOENT' });
+    },
+  );
+}
+test('remote cancellation interrupts an already running local command', posix, async (t) => {
+  const config = await setup(t);
+  const messages = await runPrompt(config, 'Cancel running command', (frame, send) => {
+    if (frame.type === 'extension_ui_request' && frame.method === 'confirm') {
+      send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+    }
+  });
+  await assertProcessStopped(path.join(config.root, 'started.txt'));
+  assert.ok(!textOf(messages).includes('Cancellation completed.'));
+});
+test(
+  'a fresh ACP session receives the call IDs and outcomes of previous Pi tool results',
+  posix,
+  async (t) => {
+    const config = await setup(t);
+    const results = [];
+    const replay = await rpc(config, { type: 'prompt', message: 'Read marker.txt' }, async (frame, send) => {
+      if (frame.type !== 'agent_end') return;
+      if (results.length === 2) return JSON.parse(textOf([frame.messages.at(-1)]));
+      const result = frame.messages.find((m) => m.role === 'toolResult');
+      results.push(result);
+      if (results.length === 1) {
+        assert.equal(result.isError, true);
+        // Returning the same text on success makes status impossible to infer from content.
+        await writeFile(path.join(config.root, 'marker.txt'), result.content[0].text);
+        send({ type: 'prompt', message: 'Read marker.txt' });
+      } else {
+        assert.equal(result.isError, false);
+        assert.deepEqual(result.content, results[0].content);
+        send({ type: 'prompt', message: 'Replay tool history' });
+      }
+    });
+    const calls = replay
+      .filter((m) => m.role === 'assistant')
+      .flatMap((m) => m.content.filter((b) => b.tool === 'read'));
+    const replayed = replay.filter((m) => m.role === 'toolResult');
+    assert.equal(calls.length, 2);
+    assert.notEqual(results[0].toolCallId, results[1].toolCallId);
+    assert.deepEqual(
+      calls.map((b) => b.id),
+      results.map((m) => m.toolCallId),
+    );
+    assert.deepEqual(
+      replayed.map((m) => [m.toolCallId, m.isError]),
+      results.map((m) => [m.toolCallId, m.isError]),
+    );
+  },
+);
+
+const userImage = {
+  type: 'image',
+  mimeType: 'image/png',
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC',
+};
+const imagePlaceholder = {
+  type: 'text',
+  text: '[Image omitted because this model accepts text input only.]',
+};
+test('Pi accounts for inclusive and separate ACP cache counters', posix, async (t) => {
+  const config = await setup(t);
+  for (const [inputTokens, totalTokens, expectedInput, expectedTotal] of [
+    [100, 110, 30, 110],
+    [100, 180, 100, 180],
+    [100, undefined, 30, 110],
+    [30, undefined, 30, 110],
+  ]) {
+    config.env.FIXTURE_USAGE = JSON.stringify({
+      inputTokens,
+      outputTokens: 10,
+      cachedReadTokens: 40,
+      cachedWriteTokens: 30,
+      totalTokens,
+    });
+    const [reply] = await runPrompt(config, 'Which model?');
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    const { input, output, cacheRead, cacheWrite, totalTokens: total } = reply.usage;
+    assert.deepEqual(
+      [input, output, cacheRead, cacheWrite, total],
+      [expectedInput, 10, 40, 30, expectedTotal],
+    );
+  }
+});
+
+test('a text-only remote model receives a placeholder for a live tool image', posix, async (t) => {
+  const config = await setup(t);
+  await writeFile(path.join(config.root, 'marker.png'), Buffer.from(userImage.data, 'base64'));
+  const messages = await runPrompt(config, 'Inspect image result');
+  const reply = messages.at(-1);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  const result = JSON.parse(textOf([reply]));
+  assert.equal(result.isError, false);
+  assert.match(result.content[0].text, /Read image file/);
+  assert.deepEqual(result.content.slice(1), [imagePlaceholder]);
+});
+
+test('Pi preserves ACP message boundaries and readable resource output', posix, async (t) => {
+  const config = await setup(t);
+  const output = (content, messageId, sessionUpdate = 'agent_message_chunk') => ({
+    sessionUpdate,
+    messageId,
+    content,
+  });
+  const text = (value) => ({ type: 'text', text: value });
+  config.env.FIXTURE_OUTPUT = JSON.stringify([
+    output(text('One'), 'a'),
+    output(text('.'), 'a'),
+    output(text('Two.'), 'b'),
+    output(text('Old')),
+    output(text(' agent.')),
+    output(text('Think'), 't1', 'agent_thought_chunk'),
+    output(text(' again.'), 't1', 'agent_thought_chunk'),
+    output(text('Next.'), 't2', 'agent_thought_chunk'),
+    output({ type: 'resource', resource: { uri: 'file:///summary.txt', text: 'The answer is 42.' } }),
+    output({ type: 'resource_link', name: 'Report', uri: 'urn:report', description: 'Results' }),
+    output({ type: 'resource', resource: { uri: 'urn:binary', mimeType: 'application/pdf', blob: 'YWJj' } }),
+    output({ type: 'image', mimeType: 'image/png', uri: 'urn:image', data: 'YWJj' }),
+    output({ type: 'audio', mimeType: 'audio/wav', data: 'YWJj' }),
+    output(text('End.')),
+  ]);
+  const [reply] = await runPrompt(config, 'Stream ACP output');
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  assert.deepEqual(reply.content, [
+    text('One.'),
+    text('Two.'),
+    text('Old agent.'),
+    { type: 'thinking', thinking: 'Think again.' },
+    { type: 'thinking', thinking: 'Next.' },
+    text('file:///summary.txt\nThe answer is 42.'),
+    text('Report\nurn:report\nResults'),
+    text('[Binary resource (application/pdf)] urn:binary'),
+    text('[image (image/png)] urn:image'),
+    text('[audio (audio/wav)]'),
+    text('End.'),
+  ]);
+});
+
+test('the running MCP session uses the tool set Pi activates after a tool result', posix, async (t) => {
+  const config = await setup(t);
+  await writeFile(path.join(config.root, 'marker.txt'), 'ok');
+  config.extension = path.join(config.root, 'change-tools.mjs');
+  await writeFile(
+    config.extension,
+    `export default function(pi) {
+    pi.on('session_start', () => { pi.setActiveTools(['read']) });
+    pi.on('tool_result', e => { if (e.toolName === 'read') pi.setActiveTools(['ls']) });
+  }`,
+  );
+  for (const transport of ['in-band', 'standalone', 'json']) {
+    config.env.FIXTURE_TOOL_EVENTS = transport;
+    const messages = await runPrompt(config, 'Inspect changed tools');
+    const reply = messages.at(-1);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    const { before, after, listing } = JSON.parse(textOf([reply]));
+    assert.deepEqual(before, ['read']);
+    assert.deepEqual(after, ['ls']);
+    assert.match(listing[0].text, /marker\.txt/);
+  }
+});
+
+test(
+  'Pi instruction replacements reach the next live MCP result once, including a cleared prompt',
+  posix,
+  async (t) => {
+    const config = await setup(t);
+    await writeFile(path.join(config.root, 'marker.txt'), 'original file content');
+    config.extension = path.join(config.root, 'change-instructions.mjs');
+    await writeFile(
+      config.extension,
+      `export default function(pi) {
+    pi.on('context_with_system', ({messages}) => {
+      const results = messages.filter(m => m.role === 'toolResult').length;
+      if (!results) return;
+      return {messages: messages.map(m => m.role === 'system'
+        ? {...m, content: results < 3 ? 'Apply workspace convention B.' : '', sections: undefined}
+        : m)};
+    });
+  }`,
+    );
+    const messages = await runPrompt(config, 'Inspect updated instructions');
+    const reply = messages.at(-1);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    const results = JSON.parse(textOf([reply]));
+    const file = { type: 'text', text: 'original file content' };
+    assert.deepEqual(
+      results.map((r) => [r.isError, r.content[0]]),
+      Array(3).fill([false, file]),
+    );
+    assert.match(results[0].content[1].text, /Updated instructions.*\nApply workspace convention B\./s);
+    assert.deepEqual(results[1].content, [file]);
+    assert.match(results[2].content[1].text, /cleared its previous instructions/);
+  },
+);
+
+async function recordedPrompts(config) {
+  const lines = await readFile(config.env.FIXTURE_PROMPT_LOG, 'utf8');
+  return lines
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+}
+
+test('a fresh ACP prompt groups user input with extension context', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.extension = path.join(config.root, 'add-turn-context.mjs');
+  await writeFile(
+    config.extension,
+    `export default function (pi) {
+    pi.on('before_agent_start', () => ({
+      message: { customType: 'test-context', content: 'Which model?', display: false }
+    }));
+  }`,
+  );
+  let completed = 0;
+  await rpc(config, { type: 'prompt', message: 'First request', images: [userImage] }, (frame, send) => {
+    if (frame.type !== 'agent_end') return;
+    assert.match(textOf([frame.messages.at(-1)]), /Using model large/);
+    if (++completed === 2) return true;
+    send({ type: 'prompt', message: 'Next request', images: [userImage] });
+  });
+  const [first, second] = await recordedPrompts(config);
+  const current = (question) => [
+    { type: 'text', text: question },
+    imagePlaceholder,
+    { type: 'text', text: 'Which model?' },
+  ];
+  assert.deepEqual(first.slice(1), current('First request'));
+  assert.deepEqual(second.slice(2), current('Next request'));
+  const prefix = 'Previous Pi conversation (completed history):\n';
+  assert.ok(second[1].text.startsWith(prefix));
+  const history = JSON.parse(second[1].text.slice(prefix.length));
+  assert.deepEqual(
+    history.map((m) => m.role),
+    ['user', 'user', 'assistant'],
+  );
+  assert.deepEqual(history[0].content, ['First request', '[Earlier image omitted]']);
+  assert.ok(!JSON.stringify([first, second]).includes(userImage.data));
+});
+
+for (const viaLocal of [false, true]) {
+  test(
+    'Pi routes completed tools to a new remote model' + (viaLocal ? ' via another provider' : ''),
+    posix,
+    async (t) => {
+      const config = await setup(t);
+      configureRouting(config);
+      if (viaLocal) config.env.FIXTURE_ROUTE_LOCAL = '1';
+      config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+      await writeFile(path.join(config.root, 'marker.txt'), 'first result');
+      await writeFile(path.join(config.root, 'second.txt'), 'second result');
+      let executions = 0;
+      const messages = await runPrompt(config, 'Read marker.txt', (event) => {
+        if (event.type === 'tool_execution_start') executions++;
+      });
+      const final = messages.at(-1);
+      assert.equal(final.stopReason, 'stop', final.errorMessage);
+      assert.equal(textOf([final]), 'Continued on small');
+      assert.equal(executions, viaLocal ? 2 : 1);
+      const prompts = await recordedPrompts(config);
+      assert.equal(prompts.length, 2);
+      const prefix = 'Previous Pi conversation (completed history):\n';
+      const history = JSON.parse(
+        prompts[1].find((block) => block.text.startsWith(prefix)).text.slice(prefix.length),
+      );
+      assert.deepEqual(
+        history.filter((m) => m.role === 'toolResult').map((m) => m.content),
+        viaLocal ? [['first result'], ['second result']] : [['first result']],
+      );
+      assert.match(prompts[1].at(-1).text, /already ran/);
+    },
+  );
+}
+
+test('steering after an approved tool result reaches the original ACP session', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  let approval;
+  const messages = await runPrompt(config, 'Write the marker', (frame, send) => {
+    if (frame.type === 'extension_ui_request' && frame.method === 'confirm') {
+      approval = frame.id;
+      send({ type: 'steer', id: 'steer-now', message: 'Follow up', images: [userImage] });
+    } else if (frame.type === 'response' && frame.id === 'steer-now') {
+      send({ type: 'extension_ui_response', id: approval, confirmed: true });
+    }
+  });
+  assert.ok(approval);
+  assert.match(textOf(messages), /Follow-up received after the tool result in the same session/);
+  const [, steering] = await recordedPrompts(config);
+  assert.deepEqual(steering, [{ type: 'text', text: 'Follow up' }, imagePlaceholder]);
+  assert.match(await readFile(path.join(config.root, 'generated.txt'), 'utf8'), /needs approval/);
+});
+
+test('steering receives changed instructions when the MCP request was withdrawn', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.extension = path.join(config.root, 'update-after-cancel.mjs');
+  await writeFile(
+    config.extension,
+    `export default function(pi) {
+    pi.on('context_with_system', ({messages}) => {
+      if (messages.some(m => m.role === 'toolResult')) return {messages: [
+        ...messages, {role: 'system', content: 'Use the updated instructions.', timestamp: Date.now()}
+      ]};
+    });
+  }`,
+  );
+  const messages = await runPrompt(config, 'Cancel write', async (frame, send) => {
+    if (frame.method === 'confirm') send({ type: 'steer', id: 'queued', message: 'Follow up' });
+    if (frame.type === 'response' && frame.id === 'queued')
+      await writeFile(path.join(config.root, 'release'), '');
+  });
+  assert.equal(messages.at(-1).stopReason, 'stop', messages.at(-1).errorMessage);
+  const prompts = await recordedPrompts(config);
+  assert.equal(prompts.length, 2);
+  const [update, steering] = prompts[1];
+  assert.match(update.text, /Updated instructions.*Use the updated instructions\./s);
+  assert.equal(steering.text, 'Follow up');
+  await assert.rejects(access(path.join(config.root, 'cancelled.txt')), { code: 'ENOENT' });
+});
+test('agy terminal quota failure, recovery, and ordinary warning text', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  const [failed] = await runPrompt(config, 'Quota failure');
+  assert.equal(failed.stopReason, 'error');
+  assert.match(failed.errorMessage, /exhausted your quota/);
+  for (const message of ['Quota recovered', 'Quoted warning']) {
+    const [ok] = await runPrompt(config, message);
+    assert.equal(ok.stopReason, 'stop');
+    assert.ok(textOf([ok]).includes(message === 'Quota recovered' ? 'Recovered' : 'Example warning'));
+  }
+});
+test('custom ACP output is not classified as an agy quota failure', posix, async (t) => {
+  const config = await setup(t);
+  const [ok] = await runPrompt(config, 'Quota failure');
+  assert.equal(ok.stopReason, 'stop');
+});
+test('one corrupt profile leaves healthy models and the repair menu available', posix, async (t) => {
+  const config = await setup(t);
+  const name = 'dddddddddddddddd.json';
+  await writeFile(path.join(config.peers, name), '{');
+  let warned = false,
+    selected = false;
+  await rpc(config, { type: 'get_available_models', id: 'catalog' }, (frame, send) => {
+    if (frame.id === 'catalog') {
+      assert.ok(frame.data.models.some((m) => m.id === hostname() + '/large'));
+      send({ type: 'prompt', message: '/remote-model', id: 'manage' });
+    } else if (frame.type === 'extension_ui_request') {
+      if (frame.method === 'notify' && frame.message.includes(name)) warned = true;
+      if (frame.method === 'select') {
+        const value = frame.options.find((v) => v.includes(name));
+        assert.ok(value);
+        selected = true;
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'confirm')
+        send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      else if (selected && frame.method === 'setStatus') return true;
+    }
+  });
+  assert.ok(warned);
+  await assert.rejects(access(path.join(config.peers, name)), { code: 'ENOENT' });
+  assert.deepEqual(profilesIn(config.peers), [peer]);
+});
+
+test(
+  'agent exit with inherited output pipes ends the turn and removes its scratch directory',
+  posix,
+  async (t) => {
+    const config = await setup(t);
+    const [reply] = await runPrompt(config, 'Exit with inherited pipes');
+    assert.equal(reply.stopReason, 'error');
+    assert.match(reply.errorMessage, /Agent exited \(4\)/);
+    assert.match(reply.errorMessage, /Sign in to the fixture agent to continue/);
+    await assertProcessStopped(path.join(config.root, 'descendant.pid'));
+    const scratch = await readFile(path.join(config.root, 'scratch'), 'utf8');
+    await assert.rejects(access(scratch), { code: 'ENOENT' });
+  },
+);
+
+test('closing a completed turn stops the agent’s detached background worker', posix, async (t) => {
+  const config = await setup(t);
+  const [reply] = await runPrompt(config, 'Start a background worker');
+  assert.equal(reply.stopReason, 'stop');
+  await assertProcessStopped(path.join(config.root, 'descendant.pid'));
+});
+
+test('local abort during delivery of a buffered completion takes precedence', posix, async (t) => {
+  const config = await setup(t);
+  config.extension = path.join(config.root, 'abort-on-done.mjs');
+  await writeFile(
+    config.extension,
+    `export default function (pi) {
+    pi.on('provider_stream_event', async (event, ctx) => {
+      if (event.data.type === 'done') {
+        await new Promise((resolve) => setImmediate(resolve));
+        ctx.abort();
+      }
+    });
+  }`,
+  );
+  const [reply] = await runPrompt(config, 'Which model?');
+  assert.equal(reply.stopReason, 'aborted');
+});
+
+test('closing ACP stdout ends the turn even while the agent is still running', posix, async (t) => {
+  const config = await setup(t);
+  const [failed] = await runPrompt(config, 'Close ACP output');
+  assert.equal(failed.stopReason, 'error');
+  assert.match(failed.errorMessage, /ACP protocol output closed/);
+  const [completed] = await runPrompt(config, 'Finish then close ACP output');
+  assert.equal(completed.stopReason, 'stop');
+});
+
+test('ACP cancellations and refusals retain reported usage', posix, async (t) => {
+  const config = await setup(t);
+  for (const [prompt, reason, diagnostic] of [
+    ['Remote cancellation', 'aborted', /cancelled/],
+    ['Remote refusal', 'error', /refusal/],
+  ]) {
+    const [reply] = await runPrompt(config, prompt);
+    assert.equal(reply.stopReason, reason);
+    assert.match(reply.errorMessage, diagnostic);
+    assert.deepEqual([reply.usage.input, reply.usage.output, reply.usage.totalTokens], [20, 5, 25]);
+  }
+});
+
+test('agy distinguishes a fragmented weekly quota failure from a quotation', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  const [failed] = await runPrompt(config, 'Weekly quota');
+  assert.equal(failed.stopReason, 'error');
+  assert.match(failed.errorMessage, /Exceeded your weekly quota/);
+  const [quoted] = await runPrompt(config, 'Split quotation');
+  assert.equal(quoted.stopReason, 'stop');
+  assert.match(textOf([quoted]), /The example reads:\n⚠ Exceeded your weekly quota/);
+});
+
+async function manage(config, select, prompt) {
+  const notifications = [];
+  let opened = false,
+    model,
+    catalog;
+  return rpc(config, { type: 'prompt', message: '/remote-model' }, (frame, send) => {
+    if (frame.type === 'extension_ui_request') {
+      if (frame.method === 'select') {
+        opened = true;
+        const value = select(frame);
+        assert.ok(value === undefined || frame.options.includes(value), frame.title);
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'confirm') {
+        send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      } else if (frame.method === 'notify') {
+        notifications.push(frame);
+      } else if (opened && frame.method === 'setStatus' && !frame.statusText?.startsWith('Connecting')) {
+        send({ type: 'get_state', id: 'state' });
+      }
+    } else if (frame.id === 'state') {
+      model = frame.data.model;
+      send({ type: 'get_available_models', id: 'catalog' });
+    } else if (frame.id === 'catalog') {
+      catalog = frame.data.models;
+      if (prompt) send({ type: 'prompt', message: prompt });
+      else return { model, catalog, notifications };
+    } else if (frame.type === 'agent_end' && catalog) {
+      return { model, catalog, notifications, reply: frame.messages.at(-1) };
+    }
+  });
+}
+const refresh = (frame) => (frame.title === 'Remote models' ? frame.options[1] : frame.options[0]);
+
+for (const [scenario, catalog] of [
+  ['missing agy selector', null],
+  ['empty agy selector', []],
+  [
+    'empty model ID',
+    [
+      { value: 'large', name: 'Large' },
+      { value: '', name: 'Bad' },
+    ],
+  ],
+  ['blank model name', [{ value: 'large', name: '  ' }]],
+]) {
+  test('refresh preserves cached models after ' + scenario, posix, async (t) => {
+    const config = await setup(t, 'agy');
+    const [before] = profilesIn(config.peers);
+    config.env.FIXTURE_CATALOG = JSON.stringify(catalog);
+    const result = await manage(config, refresh);
+    assert.ok(result.notifications.some((n) => n.notifyType === 'error' && /catalog/i.test(n.message)));
+    assert.deepEqual(profilesIn(config.peers), [before]);
+    assert.deepEqual(
+      result.catalog.filter((m) => m.provider === result.model.provider).map((m) => m.id),
+      [hostname() + '/large'],
+    );
+  });
+}
+
+test('custom ACP agents without a selector keep a default entry', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_CATALOG = 'null';
+  const { model, reply } = await manage(config, refresh, 'Which model?');
+  assert.equal(model.id, hostname() + '/default');
+  assert.equal(reply.stopReason, 'stop');
+  const [saved] = profilesIn(config.peers);
+  assert.deepEqual(saved.models, [{ id: 'default', name: 'Fixture' }]);
+  assert.equal(saved.agentDefault, true);
+});
+
+test(
+  'refresh discovers a delayed catalog and the selected model works in a fresh session',
+  posix,
+  async (t) => {
+    const config = await setup(t);
+    const agent = fileURLToPath(new URL('./model-selection-agent.cjs', import.meta.url));
+    const delayed = { ...peer, args: [agent, 'slow-selector'] };
+    const file = path.join(config.peers, profileKey(peer) + '.json');
+    await rm(file);
+    saveProfile(config.peers, delayed);
+    const { model, reply } = await manage(config, refresh, 'Which model?');
+    assert.equal(model.id, hostname() + '/large');
+    assert.equal(textOf([reply]), 'large');
+    const [saved] = profilesIn(config.peers);
+    assert.deepEqual(
+      saved.models.map((entry) => entry.id),
+      ['small', 'large'],
+    );
+    assert.equal(saved.agentDefault, false);
+  },
+);
+
+test('Pi refresh and model selection follow additions to a populated ACP catalog', posix, async (t) => {
+  const config = await setup(t);
+  await rm(path.join(config.peers, profileKey(peer) + '.json'));
+  const agent = fileURLToPath(new URL('./model-selection-agent.cjs', import.meta.url));
+  const partial = { ...peer, args: [agent, 'partial-selector'], models: [{ id: 'small', name: 'Small' }] };
+  saveProfile(config.peers, partial);
+  config.model = hostname() + '/small';
+  const { catalog } = await manage(config, refresh);
+  assert.deepEqual(
+    catalog
+      .filter((m) => m.provider === 'remote-' + profileKey(partial))
+      .map((m) => m.id)
+      .sort(),
+    [hostname() + '/large', hostname() + '/small'],
+  );
+  config.model = hostname() + '/large';
+  const [reply] = await runPrompt(config, 'Which model?');
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  assert.equal(textOf([reply]), 'large');
+});
+
+test('refresh preserves the active model across a hostname change', posix, async (t) => {
+  const config = await setup(t);
+  saveProfile(config.peers, { ...peer, hostname: 'old-host' });
+  config.model = 'old-host/large';
+  const { model, reply } = await manage(config, refresh, 'Which model?');
+  assert.equal(model.id, hostname() + '/large');
+  assert.match(textOf([reply]), /Using model large/);
+});
+
+test('cancelling replacement of a withdrawn active model preserves the old catalog', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_CATALOG = JSON.stringify([{ value: 'small', name: 'Small' }]);
+  const { model, catalog } = await manage(config, (frame) =>
+    frame.title.startsWith('Select a replacement') ? undefined : refresh(frame),
+  );
+  assert.equal(model.id, hostname() + '/large');
+  assert.deepEqual(profilesIn(config.peers), [peer]);
+  assert.ok(catalog.some((m) => m.provider === model.provider && m.id === model.id));
+});
+
+test('removing the selected connection switches Pi before its next prompt', posix, async (t) => {
+  const config = await setup(t);
+  const alternate = { ...peer, host: 'another-peer', hostname: 'alternate' };
+  saveProfile(config.peers, alternate);
+  const { model, catalog, reply } = await manage(
+    config,
+    (frame) => {
+      if (frame.title === 'Remote models') return frame.options.find((s) => s.includes(' · peer · '));
+      if (frame.title.startsWith('Switch models'))
+        return frame.options.find((s) => s.endsWith('/alternate/large'));
+      return 'Remove connection';
+    },
+    'Which model?',
+  );
+  assert.equal(model.id, 'alternate/large');
+  assert.match(textOf([reply]), /Using model large/);
+  assert.deepEqual(profilesIn(config.peers), [alternate]);
+  assert.ok(!catalog.some((m) => m.provider === 'remote-' + profileKey(peer)));
+});
+
+test('menu selections preserve executable argument boundaries', posix, async (t) => {
+  const config = await setup(t);
+  const joined = { ...peer, args: [fixture, 'A B'] };
+  const split = { ...peer, args: [fixture, 'A', 'B'] };
+  for (const p of [joined, split]) saveProfile(config.peers, p);
+  config.model = 'remote-' + profileKey(peer) + '/' + hostname() + '/large';
+  await manage(config, (frame) => {
+    if (frame.title !== 'Remote models') return 'Remove connection';
+    assert.equal(new Set(frame.options).size, frame.options.length);
+    return frame.options.find((option) => option.includes('"A","B"'));
+  });
+  assert.deepEqual(profilesIn(config.peers).map(profileKey).sort(), [peer, joined].map(profileKey).sort());
+});
+
+test('a stalled admission times out, closes the connection and clears its waiter', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const request = { controller: new AbortController() };
+  let failure;
+  const transport = {
+    toolRequests: new Map([['stalled', request]]),
+    send: (frame) => assert.deepEqual(frame, { type: 'admit_tool', id: 'stalled' }),
+    close(error) {
+      failure = error;
+      Connection.prototype.cancelTool.call(this, 'stalled');
+    },
+  };
+  const pending = Connection.prototype.admitTool.call(transport, 'stalled');
+  t.mock.timers.tick(10_000);
+  assert.equal(await pending, false);
+  assert.match(failure.message, /Timed out/);
+  assert.equal(request.resolve, undefined);
+});
+
+test(
+  'a local abort while awaiting remote admission releases Pi without executing the write',
+  posix,
+  async (t) => {
+    const config = await setup(t);
+    // This SSH stand-in keeps the transport alive but never acknowledges admission.
+    await writeFile(
+      path.join(config.root, 'bin', 'ssh'),
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const send = (frame) => console.log(JSON.stringify(frame));
+let boot = true;
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  if (boot) {
+    boot = false;
+    return send({ type: 'boot' });
+  }
+  const frame = JSON.parse(line);
+  if (frame.type === 'open') send({ type: 'ready', hostname: 'peer', models: [{ id: 'large', name: 'Large' }] });
+  if (frame.type === 'prompt') send({ type: 'tool', name: 'write', id: 'pi-remote-model-stalled',
+    args: { path: 'stalled.txt', content: 'unexpected' } });
+  if (frame.type === 'admit_tool') fs.writeFileSync(path.join(process.env.REMOTE_MODEL_TEST_DIR, 'waiting'), '');
+});
+`,
+    );
+    let abortedAt;
+    const replies = await runPrompt(config, 'Request a write', async (frame, send) => {
+      if (frame.type !== 'extension_ui_request' || frame.method !== 'confirm') return;
+      send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      const gate = path.join(config.root, 'waiting');
+      for (let i = 0; i < 200; i++) {
+        if (
+          await access(gate).then(
+            () => true,
+            () => false,
+          )
+        )
+          break;
+        await delay(10);
+      }
+      await access(gate);
+      abortedAt = performance.now();
+      send({ type: 'abort' });
+    });
+    assert.ok(
+      abortedAt !== undefined && performance.now() - abortedAt < 5000,
+      'Pi waited for the admission timeout',
+    );
+    assert.ok(!replies.some((m) => m.errorMessage?.includes('Timed out')));
+    await assert.rejects(access(path.join(config.root, 'stalled.txt')), { code: 'ENOENT' });
+  },
+);
+
+test('reusing a selected model and switching back to the initial model on the same ACP session', async (t) => {
+  const child = spawn(process.execPath, [path.join(project, 'lib', 'peer.cjs')], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const done = new Promise((resolve) => child.once('close', resolve));
+  const frames = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const timeout = setTimeout(() => child.kill(), 8000);
+  t.after(async () => {
+    clearTimeout(timeout);
+    child.stdin.end();
+    await done;
+  });
+  const next = async () => {
+    const { value, done } = await frames.next();
+    assert.equal(done, false, 'Peer closed before the expected frame');
+    return JSON.parse(value);
+  };
+  const send = (frame) => child.stdin.write(JSON.stringify(frame) + '\n');
+  assert.equal((await next()).type, 'boot');
+  send({ type: 'open', tools: [], profile: { ...peer, command: process.execPath } });
+  assert.equal((await next()).type, 'ready');
+  for (const model of ['large', 'large', 'small']) {
+    send({ type: 'prompt', model, prompt: [{ type: 'text', text: 'Which model?' }] });
+    assert.deepEqual(await next(), { type: 'text', text: 'Using model ' + model });
+    assert.equal((await next()).reason, 'end_turn');
+  }
+});
+
+for (const scenario of ['corrupt', 'cancel switch', 'repair during switch', 'unlink failure']) {
+  test('removing a loaded connection: ' + scenario, posix, async (t) => {
+    const config = await setup(t);
+    const alternate = { ...peer, host: 'another-peer', hostname: 'alternate' };
+    saveProfile(config.peers, alternate);
+    const key = profileKey(peer);
+    const provider = 'remote-' + key;
+    const file = path.join(config.peers, key + '.json');
+    const damaged = scenario !== 'unlink failure';
+    let switched = false;
+    const notifications = [];
+    const result = await rpc(config, { type: 'get_state', id: 'initial' }, async (frame, send) => {
+      if (frame.id === 'initial') {
+        assert.equal(frame.data.model.provider, provider);
+        if (damaged) await writeFile(file, '{');
+        send({ type: 'prompt', message: '/remote-model' });
+      } else if (frame.method === 'select') {
+        let value;
+        if (frame.title === 'Remote models') {
+          value = frame.options.find((s) => s.includes(damaged ? key : ' · peer · '));
+          assert.ok(value);
+        } else if (frame.title.startsWith('Switch models')) {
+          switched = true;
+          if (scenario === 'repair during switch') saveProfile(config.peers, peer);
+          if (scenario === 'unlink failure') {
+            // A directory at the target reliably fails unlink, even when tests run as root.
+            await rm(file);
+            await mkdir(file);
+          }
+          if (scenario !== 'cancel switch') {
+            value = frame.options.find((s) => s.endsWith('/alternate/large'));
+            assert.ok(value);
+          }
+        } else value = 'Remove connection';
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'confirm') {
+        send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      } else if (frame.method === 'notify') {
+        notifications.push(frame);
+      } else if (switched && frame.method === 'setStatus') {
+        send({ type: 'get_state', id: 'after' });
+      } else if (frame.id === 'after') {
+        assert.equal(
+          frame.data.model.provider,
+          scenario === 'corrupt' ? 'remote-' + profileKey(alternate) : provider,
+        );
+        send({ type: 'get_available_models', id: 'models' });
+      } else if (frame.id === 'models') return frame.data.models;
+    });
+    assert.equal(
+      result.some((m) => m.provider === provider),
+      scenario !== 'corrupt',
+    );
+    if (scenario === 'corrupt') await assert.rejects(access(file), { code: 'ENOENT' });
+    if (scenario === 'cancel switch') assert.equal(await readFile(file, 'utf8'), '{');
+    if (scenario === 'repair during switch') assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), peer);
+    if (scenario === 'unlink failure')
+      assert.ok(
+        notifications.some(
+          (n) => n.notifyType === 'error' && /directory|connection changed/i.test(n.message),
+        ),
+      );
+  });
+}
+
+for (const scenario of ['completed', 'interrupted']) {
+  test('late result for a withdrawn write after the ACP session ' + scenario, posix, async (t) => {
+    const config = await setup(t);
+    config.env.FIXTURE_EXIT_AFTER_CANCEL = scenario;
+    config.extension = path.join(config.root, 'wait-for-exit.mjs');
+    // Release Pi's result hook only once the helper has finished flushing all frames.
+    await writeFile(
+      path.join(config.root, 'bin', 'ssh'),
+      '#!/bin/sh\nfor arg do command=$arg; done\nsh -c "$command"\nstatus=$?\ntouch "$REMOTE_MODEL_TEST_DIR/exited"\nexit "$status"\n',
+    );
+    await writeFile(
+      config.extension,
+      `import { existsSync } from 'node:fs';
+      import { setTimeout as delay } from 'node:timers/promises';
+      export default function (pi) {
+        pi.on('before_provider_request', async (event) => {
+          if (!('isError' in event.payload)) return;
+          while (!existsSync(${JSON.stringify(path.join(config.root, 'exited'))})) await delay(10);
+        });
+      }`,
+    );
+    const messages = await runPrompt(config, 'Cancel write', async (frame, send) => {
+      if (frame.method !== 'confirm') return;
+      await writeFile(path.join(config.root, 'release'), '');
+      send({ type: 'extension_ui_response', id: frame.id, confirmed: false });
+    });
+    const reply = messages.at(-1);
+    assert.equal(messages[0].stopReason, 'toolUse');
+    assert.match(textOf([reply]), /Cancellation completed/);
+    if (scenario === 'completed') assert.equal(reply.stopReason, 'stop');
+    else {
+      assert.equal(reply.stopReason, 'error');
+      assert.match(reply.errorMessage, /Agent exited \(4\)/);
+    }
+    await assert.rejects(access(path.join(config.root, 'cancelled.txt')), { code: 'ENOENT' });
+  });
+}
+
+for (const loaded of [true, false]) {
+  test(
+    'failed refresh restores the live registration when the cached profile is ' +
+      (loaded ? 'missing' : 'new to this process'),
+    posix,
+    async (t) => {
+      const config = await setup(t);
+      const target = loaded ? peer : { ...peer, host: 'another-peer', hostname: 'alternate' };
+      const provider = 'remote-' + profileKey(target);
+      const file = path.join(config.peers, profileKey(target) + '.json');
+      let failed = false;
+      const reply = await rpc(config, { type: 'get_available_models', id: 'before' }, async (frame, send) => {
+        if (frame.id === 'before') {
+          assert.equal(
+            frame.data.models.some((m) => m.provider === provider),
+            loaded,
+          );
+          if (loaded) await rm(file);
+          else saveProfile(config.peers, target);
+          send({ type: 'prompt', message: '/remote-model' });
+        } else if (frame.method === 'select') {
+          let value;
+          if (frame.title === 'Remote models')
+            value = frame.options.find((v) => v.includes(' · another-peer · '));
+          else if (frame.title === 'SSH peer')
+            value = frame.options.find((v) => v.startsWith('Enter hostname'));
+          else if (frame.title === 'Remote agent') value = 'Custom ACP agent';
+          else {
+            await rm(file);
+            await mkdir(file);
+            value = 'Test connection and refresh models';
+          }
+          assert.ok(value, frame.title);
+          send({ type: 'extension_ui_response', id: frame.id, value });
+        } else if (frame.method === 'input') {
+          const value = frame.title.includes('destination')
+            ? target.host
+            : frame.title.includes('executable')
+              ? target.command
+              : JSON.stringify(target.args);
+          send({ type: 'extension_ui_response', id: frame.id, value });
+        } else if (frame.method === 'confirm') {
+          await mkdir(file);
+          send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+        } else if (frame.method === 'notify' && frame.notifyType === 'error') {
+          assert.match(frame.message, /rename|connection changed/);
+          failed = true;
+        } else if (failed && frame.method === 'setStatus') {
+          send({ type: 'get_available_models', id: 'after' });
+        } else if (frame.id === 'after') {
+          assert.deepEqual(
+            frame.data.models.filter((m) => m.provider === provider).map((m) => m.id),
+            loaded ? [peer.hostname + '/large'] : [],
+          );
+          send({ type: 'prompt', message: 'Which model?' });
+        } else if (frame.type === 'agent_end') return frame.messages.at(-1);
+      });
+      assert.equal(reply.stopReason, 'stop');
+      assert.match(textOf([reply]), /Using model large/);
+    },
+  );
+}
+
+for (const action of ['remove', 'refresh']) {
+  test('an in-flight refresh preserves a later ' + action + ' from another Pi', posix, async (t) => {
+    const config = await setup(t);
+    const alternate = { ...peer, host: 'another-peer', hostname: 'alternate' };
+    saveProfile(config.peers, alternate);
+    const provider = 'remote-' + profileKey(peer);
+    const concurrent = {
+      ...config,
+      model: 'alternate/large',
+      env: { ...config.env, FIXTURE_CATALOG: JSON.stringify([{ value: 'new', name: 'New' }]) },
+    };
+    config.env.FIXTURE_CATALOG = JSON.stringify([{ value: 'stale', name: 'Stale' }]);
+    const selectPeer = (frame) => frame.options.find((s) => s.includes(' · peer · '));
+    let conflict = false;
+    await rpc(config, { type: 'prompt', message: '/remote-model' }, async (frame, send) => {
+      if (frame.method === 'select') {
+        let value;
+        if (frame.title === 'Remote models') value = selectPeer(frame);
+        else if (frame.title.startsWith('Select a replacement')) {
+          // The first process has completed discovery. Let the second one commit before it resumes.
+          const { notifications } = await manage(concurrent, (menu) => {
+            if (menu.title === 'Remote models') return selectPeer(menu);
+            return action === 'remove' ? 'Remove connection' : 'Test connection and refresh models';
+          });
+          assert.ok(notifications.some((n) => n.notifyType === 'info'));
+          value = 'stale';
+        } else value = 'Test connection and refresh models';
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'notify') {
+        assert.equal(frame.notifyType, 'error');
+        assert.match(frame.message, /connection changed/i);
+        conflict = true;
+      } else if (conflict && frame.method === 'setStatus') {
+        send({ type: 'get_state', id: 'state' });
+      } else if (frame.id === 'state') {
+        assert.equal(frame.data.model.provider, provider);
+        assert.equal(frame.data.model.id, peer.hostname + '/large');
+        send({ type: 'get_available_models', id: 'models' });
+      } else if (frame.id === 'models') {
+        assert.deepEqual(
+          frame.data.models.filter((m) => m.provider === provider).map((m) => m.id),
+          [peer.hostname + '/large'],
+        );
+        return true;
+      }
+    });
+    const persisted = profilesIn(config.peers).find((p) => profileKey(p) === profileKey(peer));
+    if (action === 'remove') assert.equal(persisted, undefined);
+    else assert.deepEqual(persisted.models, [{ id: 'new', name: 'New' }]);
+  });
+}
