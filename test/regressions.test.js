@@ -766,6 +766,31 @@ test('Pi caches the context window first reported during a prompt', posix, async
   assert.equal((await manage(config, refresh)).model.contextWindow, 32768);
 });
 
+test('agy routes long tool names to Pi and refreshes its eager catalog after local execution', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  const name = 'mcp__workspace__fetch_the_selected_artifact_and_revision_by_name';
+  config.env.FIXTURE_LONG_TOOL = name;
+  config.extension = path.join(config.root, 'marker.mjs');
+  await writeFile(config.extension, `export default pi => {
+    const marker = {
+      name: ${JSON.stringify(name)}, label: 'Marker', description: 'Get the marker',
+      parameters: {type: 'object', properties: {color: {type: 'string'}}, required: ['color']},
+      async execute(id, args) {return {content: [{type: 'text', text: args.color + ' marker retrieved'}], details: {}}}
+    };
+    pi.registerTool(marker);
+    pi.registerTool({...marker, name: 'pi_tool_1'});
+    pi.on('session_start', () => {pi.setActiveTools([marker.name, 'pi_tool_1'])});
+    pi.on('tool_result', e => {if (e.toolName === marker.name) pi.setActiveTools(['ls'])});
+  }`);
+  const calls = [];
+  const messages = await runPrompt(config, 'Call the marker tool', (frame) => {
+    if (frame.type === 'tool_execution_start') calls.push([frame.toolName, frame.args]);
+  });
+  assert.equal(messages.at(-1).stopReason, 'stop', messages.at(-1).errorMessage);
+  assert.deepEqual(calls, [[name, {color: 'green'}], ['ls', {}]]);
+  assert.match(textOf([messages.at(-1)]), /marker\.mjs/);
+});
+
 test('custom Pi tools use the active schema, local policy, and native image results', posix, async (t) => {
   const config = await setup(t);
   saveProfile(config.peers, { ...peer, models: peer.models.map((m) => ({ ...m, image: true })) });

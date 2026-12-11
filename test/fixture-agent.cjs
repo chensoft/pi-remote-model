@@ -399,6 +399,24 @@ async function handle(m) {
         break;
       }
       const available = await call('tools/list', {});
+      if (process.env.FIXTURE_LONG_TOOL) {
+        if (prompt === 'Call the marker tool') {
+          assert.equal(available.tools.length, 2);
+          assert.ok(available.tools.some((t) => t.name === 'pi_tool_1'));
+          const marker = available.tools.find((t) => t.description.includes(process.env.FIXTURE_LONG_TOOL));
+          assert.match(marker.name, /^[A-Za-z0-9_-]{1,47}$/);
+          assert.deepEqual(marker.inputSchema.required, ['color']);
+          await call('tools/call', {name: marker.name, arguments: {color: 'green'}});
+          throw new Error('agy continued with the obsolete tool catalog');
+        }
+        assert.deepEqual(available.tools.map((t) => t.name), ['ls']);
+        const history = m.params.prompt.find((b) => b.text?.startsWith('Previous Pi conversation'));
+        assert.ok(history.text.includes('green marker retrieved'));
+        const listing = await call('tools/call', {name: 'ls', arguments: {}});
+        chunk(listing.content[0].text);
+        result = {stopReason: 'end_turn'};
+        break;
+      }
       if (prompt === 'Inspect custom tool') {
         const advertised = available.tools.some((t) => t.name === 'workspace_marker');
         const response = advertised && await call('tools/call', { name: 'workspace_marker', arguments: {} });
