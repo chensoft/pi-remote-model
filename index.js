@@ -299,6 +299,7 @@ export default async function remoteModel(pi) {
   }
   pi.on('session_start', async (event, ctx) => {
     sessionManager = ctx.sessionManager;
+    turns.workspaceCwd = ctx.cwd;
     const selected = ctx.model;
     const alias = aliases.get(selected?.provider);
     if (alias && selected.id.startsWith(alias.prefix)) {

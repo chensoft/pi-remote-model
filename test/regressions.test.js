@@ -485,7 +485,10 @@ test('resumed Pi sessions use an ACP fork or rebuild history when its source exp
   assert.match(second[0].text, /^Previous Pi conversation/);
   assert.deepEqual(second.slice(1), first);
   config.env.FIXTURE_FORK_AVAILABLE = '1';
-  assert.match(textOf(await runPrompt(config, 'Which model?')), /Using model large/);
+  // --session restores the original project's cwd even when Pi starts in a different directory.
+  const launchDir = path.join(config.root, 'other project');
+  await mkdir(launchDir);
+  assert.match(textOf(await runPrompt({ ...config, root: launchDir }, 'Which model?')), /Using model large/);
   assert.equal(await readFile(config.env.FIXTURE_SESSION_LOG, 'utf8'), 'new\nfork\nnew\nfork\n');
   assert.deepEqual((await recordedPrompts(config))[2], first);
 });
