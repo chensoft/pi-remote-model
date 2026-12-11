@@ -34,7 +34,7 @@ async function* eventMessages(response) {
 let server,
   configOptions,
   model = 'small',
-  receivedToolResult = false;
+  injectedSteering;
 function updateThinkingSelector() {
   if (!process.env.FIXTURE_FEATURES) return;
   const values = model === 'large' ? ['low', 'medium', 'high', 'xhigh'] : ['off', 'low'];
@@ -70,6 +70,13 @@ async function handle(m) {
       };
       if (process.env.FIXTURE_SESSION_LOG)
         result.agentCapabilities.sessionCapabilities = { systemPrompt: {}, fork: {} };
+      if (['injected', 'promptRequired'].includes(process.env.FIXTURE_STEER))
+        result._meta = {steering: {supported: true}};
+      break;
+    case '_session/steering':
+      assert.equal(m.params._meta.steering.idleBehavior, 'promptRequired');
+      if (process.env.FIXTURE_STEER === 'injected') injectedSteering = m.params.prompt;
+      result = {outcome: process.env.FIXTURE_STEER};
       break;
     case 'session/fork':
       assert.equal(m.params.sessionId, 'test');
@@ -257,11 +264,8 @@ async function handle(m) {
         break;
       }
       if (m.params.prompt.some((block) => block.text === 'Follow up')) {
-        chunk(
-          receivedToolResult
-            ? 'Follow-up received after the tool result in the same session.'
-            : 'Lost original tool session.',
-        );
+        assert.ok(m.params.prompt.some((b) => b.text?.startsWith('Previous Pi conversation')));
+        chunk('Follow-up received with Pi history.');
         result = { stopReason: 'end_turn' };
         break;
       }
@@ -447,7 +451,12 @@ async function handle(m) {
           ? { name: 'write', arguments: { path: 'generated.txt', content: 'Workspace marker' } }
           : { name: 'read', arguments: { path: 'marker.txt' } },
       );
-      receivedToolResult = !read.isError;
+      if (process.env.FIXTURE_STEER && wantsWrite) {
+        if (injectedSteering) chunk(JSON.stringify(injectedSteering));
+        else await call('tools/call', { name: 'write', arguments: {path: 'obsolete.txt', content: 'Old plan'} });
+        result = {stopReason: 'end_turn'};
+        break;
+      }
       const text = read.content.map((b) => b.text).join('');
       send({
         method: 'session/update',

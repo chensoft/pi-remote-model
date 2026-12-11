@@ -375,6 +375,28 @@ test('Pi preserves ACP message boundaries and readable resource output', posix, 
   ]);
 });
 
+test('Pi shows changing plans and provisional tool input without executing a proposal', posix, async (t) => {
+  const config = await setup(t);
+  const plan = (status) => ({sessionUpdate: 'plan', entries: [{content: 'Check file', priority: 'medium', status}]});
+  config.env.FIXTURE_OUTPUT = JSON.stringify([
+    plan('pending'), plan('in_progress'),
+    {sessionUpdate: 'tool_call', toolCallId: 'proposal', title: 'Write file', status: 'pending'},
+    {sessionUpdate: 'tool_call_update', toolCallId: 'proposal', rawInput: {path: 'preview.txt'}},
+    {sessionUpdate: 'tool_call_update', toolCallId: 'proposal', status: 'failed'},
+    plan('completed'),
+    {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Done'}},
+  ]);
+  const plans = [], previews = [];
+  const messages = await runPrompt(config, 'Stream ACP output', (frame) => {
+    if (frame.widgetKey === 'remote-model-plan') plans.push(frame.widgetLines);
+    if (frame.statusKey === 'remote-model-tool') previews.push(frame.statusText);
+    assert.notEqual(frame.type, 'tool_execution_start');
+  });
+  assert.deepEqual(plans.slice(0, 3), [['[ ] Check file'], ['[>] Check file'], ['[x] Check file']]);
+  assert.deepEqual(previews, ['Write file', 'Write file {"path":"preview.txt"}', undefined]);
+  assert.deepEqual(messages.at(-1).content, [{type: 'text', text: 'Done'}]);
+});
+
 test('the running MCP session uses the tool set Pi activates after a tool result', posix, async (t) => {
   const config = await setup(t);
   await writeFile(path.join(config.root, 'marker.txt'), 'ok');
@@ -552,25 +574,39 @@ for (const viaLocal of [false, true]) {
   );
 }
 
-test('steering after an approved tool result reaches the original ACP session', posix, async (t) => {
-  const config = await setup(t);
-  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
-  await installWritePolicy(config);
-  let approval;
-  const messages = await runPrompt(config, 'Write the marker', (frame, send) => {
-    if (frame.type === 'extension_ui_request' && frame.method === 'confirm') {
-      approval = frame.id;
-      send({ type: 'steer', id: 'steer-now', message: 'Follow up', images: [userImage] });
-    } else if (frame.type === 'response' && frame.id === 'steer-now') {
-      send({ type: 'extension_ui_response', id: approval, confirmed: true });
+for (const delivery of ['injected', 'promptRequired', 'unsupported']) {
+  test('steering precedes the next workspace action: ' + delivery, posix, async (t) => {
+    const config = await setup(t);
+    config.env.FIXTURE_STEER = delivery;
+    config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+    await installWritePolicy(config);
+    let approval;
+    const messages = await runPrompt(config, 'Write the marker', (frame, send) => {
+      if (frame.method === 'confirm') {
+        assert.equal(approval, undefined, 'Only the first write should run');
+        approval = frame.id;
+        send({ type: 'steer', id: 'steer-now', message: 'Follow up', images: [userImage] });
+      } else if (frame.type === 'response' && frame.id === 'steer-now') {
+        send({ type: 'extension_ui_response', id: approval, confirmed: true });
+      }
+    });
+    assert.ok(approval);
+    const reply = messages.at(-1);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    const prompts = await recordedPrompts(config);
+    const expected = [{type: 'text', text: 'Follow up'}, imagePlaceholder];
+    if (delivery === 'injected') {
+      assert.equal(prompts.length, 1);
+      assert.deepEqual(JSON.parse(textOf([reply])), expected);
+    } else {
+      assert.equal(prompts.length, 2);
+      assert.deepEqual(prompts[1].slice(-2), expected);
+      assert.ok(prompts[1].some((b) => b.text?.includes('Successfully wrote')));
     }
+    assert.equal(await readFile(path.join(config.root, 'generated.txt'), 'utf8'), 'Workspace marker');
+    await assert.rejects(access(path.join(config.root, 'obsolete.txt')), {code: 'ENOENT'});
   });
-  assert.ok(approval);
-  assert.match(textOf(messages), /Follow-up received after the tool result in the same session/);
-  const [, steering] = await recordedPrompts(config);
-  assert.deepEqual(steering, [{ type: 'text', text: 'Follow up' }, imagePlaceholder]);
-  assert.match(await readFile(path.join(config.root, 'generated.txt'), 'utf8'), /Workspace marker/);
-});
+}
 
 test('steering receives changed instructions when the MCP request was withdrawn', posix, async (t) => {
   const config = await setup(t);
@@ -601,9 +637,8 @@ test('steering receives changed instructions when the MCP request was withdrawn'
   assert.equal(messages.at(-1).stopReason, 'stop', messages.at(-1).errorMessage);
   const prompts = await recordedPrompts(config);
   assert.equal(prompts.length, 2);
-  const [update, steering] = prompts[1];
-  assert.match(update.text, /Updated instructions.*Use the updated instructions\./s);
-  assert.equal(steering.text, 'Follow up');
+  assert.ok(prompts[1].some((b) => b.text?.includes('Use the updated instructions.')));
+  assert.equal(prompts[1].at(-1).text, 'Follow up');
   await assert.rejects(access(path.join(config.root, 'cancelled.txt')), { code: 'ENOENT' });
 });
 test('agy terminal quota failure, recovery, and ordinary warning text', posix, async (t) => {

@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { sshAliases } from './lib/ssh-aliases.js';
 import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
@@ -8,6 +8,10 @@ import { connectionName, driverName, profileKey, profilesIn, removeProfile, save
 import { RemoteTurns } from './lib/turn.js';
 
 const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const planMarks = new Map([['pending', '[ ]'], ['in_progress', '[>]'], ['completed', '[x]']]);
+function displayLine(value) {
+  return typeof value === 'string' ? stripVTControlCharacters(value).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim() : '';
+}
 function thinkingMap(selector) {
   if (!selector) return;
   const map = Object.fromEntries(thinkingLevels.map((level) => [level, null]));
@@ -62,6 +66,41 @@ async function askProfile(ui) {
 export default async function remoteModel(pi) {
   const dir = join(getAgentDir(), 'remote-model', 'peers');
   const turns = new RemoteTurns();
+  let planVisible = false, preview;
+  function clearProgress(ctx) {
+    if (planVisible) ctx.ui.setWidget('remote-model-plan', undefined);
+    if (preview) ctx.ui.setStatus('remote-model-tool', undefined);
+    planVisible = false;
+    preview = undefined;
+  }
+  pi.on('provider_stream_event', ({ api, provider, data }, ctx) => {
+    if (!ctx.hasUI || api !== 'pi-remote-model-' + provider) return;
+    if (data?.type === 'plan' && Array.isArray(data.entries)) {
+      const lines = [];
+      for (const entry of data.entries) {
+        const content = displayLine(entry?.content);
+        if (content) lines.push((planMarks.get(entry.status) ?? '[-]') + ' ' + content);
+      }
+      ctx.ui.setWidget('remote-model-plan', lines.length ? lines : undefined);
+      planVisible = lines.length > 0;
+    } else if (data?.type === 'tool_update' && typeof data.toolCallId === 'string' &&
+        data.status !== 'completed' && data.status !== 'failed') {
+      const prior = preview?.id === data.toolCallId ? preview : undefined;
+      const summary = displayLine(data.rawInput?.toolSummary);
+      const label = summary || displayLine(data.title) || displayLine(data.name) || prior?.label;
+      if (label) {
+        let args = prior?.args;
+        if (data.rawInput != null) args = summary ? '' : displayLine(JSON.stringify(data.rawInput)).slice(0, 160);
+        if (!prior || prior.label !== label || prior.args !== args)
+          ctx.ui.setStatus('remote-model-tool', args ? label + ' ' + args : label);
+        preview = { id: data.toolCallId, label, args };
+      }
+    } else if (preview && (data?.type === 'tool' ||
+        (data?.type === 'tool_update' && data.toolCallId === preview.id))) {
+      ctx.ui.setStatus('remote-model-tool', undefined);
+      preview = undefined;
+    }
+  });
   const registeredProfiles = new Map();
   const names = new Map();
   const invalid = [];
@@ -337,6 +376,7 @@ export default async function remoteModel(pi) {
       useRemoteDefault(model, ctx);
   });
   pi.on('session_shutdown', (_event, ctx) => {
+    clearProgress(ctx);
     const idle = turns.idle;
     try {
       if (idle?.connection.forkSource && ctx.sessionManager.getSessionFile() &&
@@ -349,6 +389,7 @@ export default async function remoteModel(pi) {
     }
   });
   pi.on('agent_end', async (_event, ctx) => {
+    clearProgress(ctx);
     turns.closeAll(true);
     const observed = new Map(turns.contextWindows);
     turns.contextWindows.clear();
@@ -366,7 +407,9 @@ export default async function remoteModel(pi) {
       await applyCatalog(ctx, { ...profile, models }, revisions.get(key + '.json'));
     }
   });
-  pi.on('message_start', ({ message }) => {
+  pi.on('message_start', ({ message }, ctx) => {
+    if (message.role === 'user' || (message.role === 'assistant' && message.api !== 'pi-remote-model-' + message.provider))
+      clearProgress(ctx);
     if (message.role !== 'assistant') return;
     // A router can send the continuation to a provider outside this extension.
     for (const entry of turns.pending.values()) {

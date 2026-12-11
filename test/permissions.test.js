@@ -51,7 +51,8 @@ test('permissions use the current prompt’s tool identity across ACP updates', 
   const turn = async (...frames) => {
     send({ type: 'prompt', model: 'model', prompt: [{ type: 'text', text: JSON.stringify(frames) }] });
     for (const [id, outcome] of expected.splice(0)) {
-      const frame = await next();
+      let frame = await next();
+      while (frame.type === 'tool_update') frame = await next();
       assert.equal(frame.type, 'text', id);
       assert.deepEqual(JSON.parse(frame.text), outcome, id);
     }
