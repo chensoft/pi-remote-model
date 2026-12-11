@@ -72,6 +72,7 @@ export default async function remoteModel(pi) {
   const aliases = new Map();
   let sessionManager;
   const modeEntry = 'remote-model-mode';
+  const checkpointEntry = 'remote-model-session';
   function selectedMode(profile, modelId) {
     const key = profileKey(profile);
     const saved = sessionManager?.getBranch().findLast((entry) =>
@@ -131,7 +132,9 @@ export default async function remoteModel(pi) {
       const route = routes.get(model.id);
       if (!route) throw new Error('Remote model is no longer available: ' + model.id);
       const mode = selectedMode(route.profile, route.model.id);
-      return turns.stream(route.profile, route.model.id, model, context, options, mode);
+      const checkpoint = sessionManager?.getBranch().findLast((entry) =>
+        entry.type === 'custom' && entry.customType === checkpointEntry)?.data;
+      return turns.stream(route.profile, route.model.id, model, context, options, mode, checkpoint);
     };
     pi.registerProvider({
       id: provider,
@@ -332,9 +335,20 @@ export default async function remoteModel(pi) {
     )
       useRemoteDefault(model, ctx);
   });
-  pi.on('session_shutdown', () => turns.closeAll());
+  pi.on('session_shutdown', (_event, ctx) => {
+    const idle = turns.idle;
+    try {
+      if (idle?.connection.forkSource && ctx.sessionManager.getSessionFile() &&
+          idle.sessionId === ctx.sessionManager.getSessionId()) {
+        // Only publish a source once we stop extending it. Resumed or parallel Pi sessions fork it.
+        pi.appendEntry(checkpointEntry, { source: idle.connection.forkSource, scope: idle.scope, history: idle.history });
+      }
+    } finally {
+      turns.closeAll();
+    }
+  });
   pi.on('agent_end', async (_event, ctx) => {
-    turns.closeAll();
+    turns.closeAll(true);
     const observed = new Map(turns.contextWindows);
     turns.contextWindows.clear();
     for (const [profile, windows] of observed) {

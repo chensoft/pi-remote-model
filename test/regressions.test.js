@@ -62,7 +62,7 @@ async function rpc(setup, initial, handle) {
       '-e',
       project,
       ...(setup.extension ? ['-e', setup.extension] : []),
-      '--no-session',
+      ...(setup.sessionFile ? ['--session', setup.sessionFile] : ['--no-session']),
       '--no-skills',
       ...(setup.tools ? ['--tools', setup.tools] : []),
       ...(setup.thinking ? ['--thinking', setup.thinking] : []),
@@ -252,6 +252,9 @@ test(
   async (t) => {
     const config = await setup(t);
     const results = [];
+    config.extension = path.join(config.root, 'change-system.mjs');
+    await writeFile(config.extension, `export default pi => pi.on('before_agent_start', event =>
+      event.prompt === 'Replay tool history' ? { systemPrompt: 'Review the recorded tool outcomes.' } : undefined)`);
     const replay = await rpc(config, { type: 'prompt', message: 'Read marker.txt' }, async (frame, send) => {
       if (frame.type !== 'agent_end') return;
       if (results.length === 2) return JSON.parse(textOf([frame.messages.at(-1)]));
@@ -437,7 +440,7 @@ async function recordedPrompts(config) {
     .map((line) => JSON.parse(line));
 }
 
-test('a fresh ACP prompt groups user input with extension context', posix, async (t) => {
+test('a continued ACP session receives only new user input and extension context', posix, async (t) => {
   const config = await setup(t);
   config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
   config.extension = path.join(config.root, 'add-turn-context.mjs');
@@ -463,22 +466,39 @@ test('a fresh ACP prompt groups user input with extension context', posix, async
     { type: 'text', text: 'Which model?' },
   ];
   assert.deepEqual(first.slice(1), current('First request'));
-  assert.deepEqual(second.slice(2), current('Next request'));
-  const prefix = 'Previous Pi conversation (completed history):\n';
-  assert.ok(second[1].text.startsWith(prefix));
-  const history = JSON.parse(second[1].text.slice(prefix.length));
-  assert.deepEqual(
-    history.map((m) => m.role),
-    ['user', 'user', 'assistant'],
-  );
-  assert.deepEqual(history[0].content, ['First request', '[Earlier image omitted]']);
+  assert.deepEqual(second, current('Next request'));
   assert.ok(!JSON.stringify([first, second]).includes(userImage.data));
 });
 
-test('a vision agent receives current and historical image bytes in attachment order', posix, async (t) => {
+test('resumed Pi sessions use an ACP fork or rebuild history when its source expires', posix, async (t) => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'session.jsonl');
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.env.FIXTURE_SESSION_LOG = path.join(config.root, 'sessions.log');
+  for (let i = 0; i < 2; i++) {
+    const replies = await runPrompt(config, 'Which model?');
+    assert.match(textOf(replies), /Using model large/);
+  }
+  assert.equal(await readFile(config.env.FIXTURE_SESSION_LOG, 'utf8'), 'new\nfork\nnew\n');
+  const [first, second] = await recordedPrompts(config);
+  assert.deepEqual(first, [{type: 'text', text: 'Which model?'}]);
+  assert.match(second[0].text, /^Previous Pi conversation/);
+  assert.deepEqual(second.slice(1), first);
+  config.env.FIXTURE_FORK_AVAILABLE = '1';
+  assert.match(textOf(await runPrompt(config, 'Which model?')), /Using model large/);
+  assert.equal(await readFile(config.env.FIXTURE_SESSION_LOG, 'utf8'), 'new\nfork\nnew\nfork\n');
+  assert.deepEqual((await recordedPrompts(config))[2], first);
+});
+
+test('edited Pi history opens a fresh session with current and historical images in attachment order', posix, async (t) => {
   const config = await setup(t);
   config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
   saveProfile(config.peers, { ...peer, models: peer.models.map((model) => ({ ...model, image: true })) });
+  config.extension = path.join(config.root, 'edit-history.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('context_with_system', ({ messages }) => {
+    if (messages.some(m => m.role === 'assistant')) return {messages: messages.map(m => m.role === 'assistant'
+      ? {...m, content: [{type: 'text', text: 'Edited assistant reply'}]} : m)};
+  });`);
   const secondImage = { ...userImage, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' };
   let completed = 0;
   await rpc(config, { type: 'prompt', message: 'Which model?', images: [userImage, secondImage] }, (frame, send) => {
@@ -492,6 +512,7 @@ test('a vision agent receives current and historical image bytes in attachment o
   assert.deepEqual(second.filter((block) => block.type === 'image'), [userImage, secondImage, secondImage]);
   const history = JSON.parse(second[1].text.slice('Previous Pi conversation (completed history):\n'.length));
   assert.deepEqual(history[0].content, ['Which model?', '[Attached history image 1]', '[Attached history image 2]']);
+  assert.deepEqual(history[1].content, ['Edited assistant reply']);
 });
 
 for (const viaLocal of [false, true]) {
@@ -587,6 +608,9 @@ test('agy terminal quota failure, recovery, and ordinary warning text', posix, a
   const [failed] = await runPrompt(config, 'Quota failure');
   assert.equal(failed.stopReason, 'error');
   assert.match(failed.errorMessage, /exhausted your quota/);
+  const [exhausted] = await runPrompt(config, 'Resource exhausted');
+  assert.equal(exhausted.stopReason, 'error');
+  assert.match(exhausted.errorMessage, /RESOURCE_EXHAUSTED/);
   for (const message of ['Quota recovered', 'Quoted warning']) {
     const [ok] = await runPrompt(config, message);
     assert.equal(ok.stopReason, 'stop');

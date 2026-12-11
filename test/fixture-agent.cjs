@@ -10,11 +10,12 @@ if (process.argv.includes('--version')) {
   console.log('1.5.27');
   process.exit(0);
 }
+let sessionId = 'test';
 const chunk = (text) =>
   send({
     method: 'session/update',
     params: {
-      sessionId: 'test',
+      sessionId,
       update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
     },
   });
@@ -67,11 +68,25 @@ async function handle(m) {
         agentCapabilities: { mcpCapabilities: { http: true }, promptCapabilities: { image: !!process.env.FIXTURE_FEATURES } },
         agentInfo: { name: 'Fixture' },
       };
+      if (process.env.FIXTURE_SESSION_LOG)
+        result.agentCapabilities.sessionCapabilities = { systemPrompt: {}, fork: {} };
       break;
+    case 'session/fork':
+      assert.equal(m.params.sessionId, 'test');
+      fs.appendFileSync(process.env.FIXTURE_SESSION_LOG, 'fork\n');
+      if (!process.env.FIXTURE_FORK_AVAILABLE)
+        return send({id: m.id, error: {code: -32002, message: 'Session expired'}});
+      sessionId = 'forked';
+      // Use the same model and tool configuration for the new independent session.
     case 'session/new':
+      if (process.env.FIXTURE_SESSION_LOG) {
+        assert.equal(m.params.systemPrompt.mode, 'append');
+        assert.ok(m.params.systemPrompt.content[0].text);
+        if (m.method === 'session/new') fs.appendFileSync(process.env.FIXTURE_SESSION_LOG, 'new\n');
+      }
       server = m.params.mcpServers[0].url;
       result = {
-        sessionId: 'test',
+        sessionId,
         configOptions: [
           {
             type: 'select',
@@ -97,7 +112,7 @@ async function handle(m) {
         const announce = (options) => {
           send({
             method: 'session/update',
-            params: { sessionId: 'test', update: { sessionUpdate: 'config_option_update', configOptions: options } },
+            params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: options } },
           });
         };
         result.configOptions = initialSelector === 'partial' ? partial : undefined;
@@ -157,7 +172,7 @@ async function handle(m) {
         break;
       }
       if (prompt === 'Which parameters?') {
-        send({method:'session/update', params:{sessionId:'test',update:{sessionUpdate:'usage_update',size:32768,used:12,cost:{amount:0.015,currency:'USD'}}}});
+        send({method:'session/update', params:{sessionId,update:{sessionUpdate:'usage_update',size:32768,used:12,cost:{amount:0.015,currency:'USD'}}}});
         chunk(JSON.stringify(configOptions.filter((o) => o.category === 'model_config').map((o) => [o.id, o.currentValue])));
         result = {stopReason:'end_turn',usage:{inputTokens:12,outputTokens:6,thoughtTokens:3,totalTokens:18}};
         break;
@@ -188,7 +203,7 @@ async function handle(m) {
       }
       if (prompt === 'Stream ACP output') {
         for (const update of JSON.parse(process.env.FIXTURE_OUTPUT)) {
-          send({ method: 'session/update', params: { sessionId: 'test', update } });
+          send({ method: 'session/update', params: { sessionId, update } });
         }
         result = { stopReason: 'end_turn' };
         break;
@@ -223,6 +238,11 @@ async function handle(m) {
         if (prompt === 'Split quotation') chunk('The example reads:');
         chunk('\n⚠ Exceeded your ');
         chunk('weekly quota\n');
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Resource exhausted') {
+        chunk('\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n');
         result = { stopReason: 'end_turn' };
         break;
       }
@@ -414,7 +434,7 @@ async function handle(m) {
       send({
         method: 'session/update',
         params: {
-          sessionId: 'test',
+          sessionId,
           update: {
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: 'Local tool returned ' + text },
