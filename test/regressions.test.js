@@ -739,6 +739,29 @@ test('Pi refresh and model selection follow additions to a populated ACP catalog
   assert.equal(textOf([reply]), 'large');
 });
 
+test('Antigravity refresh and prompting pick up late model announcements', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  config.env.FIXTURE_DELAYED_SELECTOR = 'partial';
+  const { reply } = await manage(config, refresh, 'Which model?');
+  const [saved] = profilesIn(config.peers);
+  assert.deepEqual(saved.models.map((m) => m.id), ['small', 'large']);
+  assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+  assert.match(textOf([reply]), /Using model large/);
+
+  config.env.FIXTURE_DELAYED_SELECTOR = 'missing';
+  const [next] = await runPrompt(config, 'Which model?');
+  assert.equal(next.stopReason, 'stop', next.errorMessage);
+  assert.match(textOf([next]), /Using model large/);
+});
+
+test('Antigravity shares one catalog deadline between discovery and the first prompt', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  config.env.FIXTURE_DELAYED_SELECTOR = 'after-deadline';
+  const [reply] = await runPrompt(config, 'Which model?');
+  assert.equal(reply.stopReason, 'error');
+  assert.match(reply.errorMessage, /Model no longer available; refresh the connection/);
+});
+
 test('refresh preserves the active model across a hostname change', posix, async (t) => {
   const config = await setup(t);
   saveProfile(config.peers, { ...peer, hostname: 'old-host' });

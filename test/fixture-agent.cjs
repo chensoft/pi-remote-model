@@ -66,6 +66,20 @@ async function handle(m) {
         else result.configOptions[0].options = models;
       }
       configOptions = result.configOptions;
+      const initialSelector = process.env.FIXTURE_DELAYED_SELECTOR;
+      if (initialSelector) {
+        const partial = [{ ...configOptions[0], options: configOptions[0].options.slice(0, 1) }];
+        const announce = (options) => {
+          send({
+            method: 'session/update',
+            params: { sessionId: 'test', update: { sessionUpdate: 'config_option_update', configOptions: options } },
+          });
+        };
+        result.configOptions = initialSelector === 'partial' ? partial : undefined;
+        const late = initialSelector === 'after-deadline';
+        if (!result.configOptions) setTimeout(() => announce(partial), late ? 3000 : 850);
+        setTimeout(() => announce(configOptions), late ? 6500 : 1500);
+      }
       break;
     case 'session/set_config_option':
       if (model === m.params.value) throw new Error('Model was redundantly selected');

@@ -54,7 +54,13 @@ for (const scenario of ['rejected-selection', 'delayed-conflict', 'ack-then-fall
   });
 }
 
-for (const scenario of ['unconfirmed', 'foreign-confirmation']) {
+for (const scenario of [
+  'unconfirmed',
+  'foreign-confirmation',
+  'stalled-selection',
+  'stalled-legacy',
+  'late-confirmation',
+]) {
   test('selection expires without confirmation from this session: ' + scenario, async (t) => {
     const peer = await openPeer(t, scenario);
     peer.prompt();
@@ -114,6 +120,15 @@ test('a cached concrete model waits for a selector that arrives after discovery'
   peer.prompt();
   assert.deepEqual(await peer.next(), { type: 'text', text: 'large' });
   assert.deepEqual(await peer.next(), { type: 'done', reason: 'end_turn' });
+});
+
+test('a later prompt on the same peer gets a fresh catalog deadline', async (t) => {
+  const peer = await openPeer(t, 'later-prompt-catalog', ['small']);
+  for (const model of ['small', 'large']) {
+    peer.prompt(model);
+    assert.deepEqual(await peer.next(), { type: 'text', text: model });
+    assert.deepEqual(await peer.next(), { type: 'done', reason: 'end_turn' });
+  }
 });
 
 test('a withdrawn model eventually reports that the connection needs refreshing', async (t) => {

@@ -61,14 +61,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           return send(first, { id, result: { sessionId: 'session', configOptions: [] } });
         return send(first, notification(), foreign, { id, result: { sessionId: 'session' } });
       }
-      if (scenario === 'partial-selector') {
+      if (scenario === 'partial-selector' || scenario === 'later-prompt-catalog') {
         const partial = notification();
         partial.params.update.configOptions[0].options = snapshot()[0].options.slice(0, 1);
+        if (scenario === 'later-prompt-catalog') {
+          reply({ sessionId: 'session', configOptions: [{ ...snapshot()[0], options: [] }] });
+          return setTimeout(() => send(partial), 100);
+        }
         reply({ sessionId: 'session', configOptions: partial.params.update.configOptions });
         setTimeout(() => send(partial), 100);
         return setTimeout(() => send(notification()), 850);
       }
-      if (scenario === 'legacy')
+      if (scenario === 'legacy' || scenario === 'stalled-legacy')
         return reply({
           sessionId: 'session',
           models: {
@@ -98,12 +102,19 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       return reply({ sessionId: 'session', configOptions: snapshot() });
     case 'session/set_model':
+      if (scenario === 'stalled-legacy') return;
       current = params.modelId;
       return reply({});
     case 'session/set_config_option': {
       if (params.configId !== selectorId)
         return send({ id, error: { code: -32602, message: 'Stale selector ID' } });
       if (scenario === 'unconfirmed') return reply({});
+      if (scenario === 'stalled-selection') return;
+      if (scenario === 'late-confirmation') {
+        current = params.value;
+        setTimeout(() => reply({}), 1400);
+        return setTimeout(() => send(notification()), 2700);
+      }
       if (scenario === 'delayed-conflict') {
         reply({});
         return setTimeout(() => send(notification()), 25);
@@ -152,6 +163,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         },
       };
       const end = { id, result: { stopReason: 'end_turn' } };
+      if (scenario === 'later-prompt-catalog' && promptCount === 1) {
+        // Finish the first prompt after the discovery deadline, then announce the second model.
+        return setTimeout(() => {
+          send(output, end);
+          setTimeout(() => send(notification()), 1000);
+        }, 5100);
+      }
       if (scenario === 'idle-fallback' && promptCount === 1) {
         // All frames arrive together; the model change belongs to the next prompt.
         current = 'small';
