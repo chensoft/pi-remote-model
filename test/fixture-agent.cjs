@@ -10,6 +10,15 @@ if (process.argv.includes('--version')) {
   console.log('1.5.27');
   process.exit(0);
 }
+if (process.argv.includes('--login')) {
+  console.log('https://accounts.google.com/fixture');
+  createInterface({ input: process.stdin }).once('line', (line) => {
+    if (line !== 'fixture-code') process.exit(1);
+    if (process.env.FIXTURE_AUTH_FILE) fs.writeFileSync(process.env.FIXTURE_AUTH_FILE, 'signed in');
+    process.exit(0);
+  });
+  return;
+}
 let sessionId = 'test';
 const chunk = (text) =>
   send({
@@ -86,6 +95,8 @@ async function handle(m) {
       sessionId = 'forked';
       // Use the same model and tool configuration for the new independent session.
     case 'session/new':
+      if (process.env.FIXTURE_AUTH_FILE && !fs.existsSync(process.env.FIXTURE_AUTH_FILE))
+        return send({ id: m.id, error: { code: -32000, message: 'Authentication required' } });
       if (process.env.FIXTURE_OPEN_COST) {
         send({method: 'session/update', params: {sessionId, update: {sessionUpdate: 'usage_update',
           used: 0, size: 32768, cost: JSON.parse(process.env.FIXTURE_OPEN_COST)}}});

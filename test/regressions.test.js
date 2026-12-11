@@ -149,6 +149,118 @@ test('selecting a model shared by two peers starts SSH on the selected host', po
   }
 });
 
+test('cached models list offline and reconnect on the next prompt', posix, async (t) => {
+  const config = await setup(t);
+  const ssh = path.join(config.root, 'bin', 'ssh');
+  const original = await readFile(ssh);
+  await writeFile(ssh, '#!/bin/sh\ntouch attempted\necho "host unreachable" >&2\nexit 255\n');
+  let offline = true;
+  await rpc(config, { type: 'get_available_models', id: 'catalog' }, async (frame, send) => {
+    if (frame.id === 'catalog') {
+      assert.ok(frame.data.models.some((model) => model.id === 'large ' + hostname()));
+      await assert.rejects(access(path.join(config.root, 'attempted')), { code: 'ENOENT' });
+      send({ type: 'prompt', message: 'Which model?' });
+    } else if (frame.type === 'agent_end') {
+      const reply = frame.messages.at(-1);
+      if (!offline) {
+        assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+        return true;
+      }
+      assert.equal(reply.stopReason, 'error');
+      await access(path.join(config.root, 'attempted'));
+      await writeFile(ssh, original);
+      offline = false;
+      send({ type: 'prompt', message: 'Which model?' });
+    }
+  });
+});
+
+test('Pi login authenticates the chosen agy peer and stores only the SSH marker', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  const second = { ...peer, driver: 'agy', host: 'other', hostname: 'second', command: 'agy', args: [] };
+  saveProfile(config.peers, second);
+  config.model = 'agy/large second';
+  config.env.FIXTURE_SESSION_LOG = path.join(config.root, 'sessions.log');
+  const ssh = path.join(config.root, 'bin', 'ssh');
+  await writeFile(ssh, '#!/bin/sh\nfor arg do host=$command; command=$arg; done\nprintf "%s" "$host" > selected-peer\nexec sh -c "$command"\n');
+  config.extension = path.join(config.root, 'login.mjs');
+  await writeFile(config.extension, `import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+  export default pi => pi.registerCommand('test-login', {
+    handler: async (_, ctx) => {
+      const runtime = await ModelRuntime.create({ refreshOnCreate: false });
+      runtime.registerNativeProvider(ctx.modelRegistry.getProvider('agy'));
+      await runtime.login('agy', 'api_key', {
+        prompt: async (p) => p.type === 'select' ? p.options.find(o => o.label === 'second').id : 'fixture-code',
+        notify: (event) => ctx.ui.notify(event.url, 'info'),
+      });
+      ctx.ui.notify('signed in', 'info');
+    },
+  });`);
+  let link, signedIn = false;
+  await rpc(config, { type: 'prompt', message: 'Which model?' }, (frame, send) => {
+    if (frame.type === 'agent_end') {
+      const reply = frame.messages.at(-1);
+      assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+      if (signedIn) return true;
+      send({ type: 'prompt', message: '/test-login' });
+    } else if (frame.method === 'notify') {
+      assert.notEqual(frame.notifyType, 'error', frame.message);
+      if (frame.message === 'signed in') {
+        signedIn = true;
+        send({ type: 'prompt', message: 'Which model?' });
+      } else link = frame.message;
+    }
+  });
+  assert.equal(await readFile(config.env.FIXTURE_SESSION_LOG, 'utf8'), 'new\nnew\n');
+  assert.equal(link, 'https://accounts.google.com/fixture');
+  assert.equal(await readFile(path.join(config.root, 'selected-peer'), 'utf8'), 'other');
+  const auth = JSON.parse(await readFile(path.join(config.env.PI_CODING_AGENT_DIR, 'auth.json'), 'utf8'));
+  assert.deepEqual(auth.agy, { type: 'api_key', key: 'ssh-agent' });
+});
+
+test('the connection wizard signs in before saving a new agy catalog', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  config.env.FIXTURE_AUTH_FILE = path.join(config.root, 'peer-login');
+  const [failure] = await runPrompt(config, 'Which model?');
+  assert.match(failure.errorMessage, /Sign in to agy on peer using Pi \/login/);
+  await rpc(config, { type: 'prompt', message: '/remote-model' }, (frame, send) => {
+    if (frame.type !== 'extension_ui_request') return;
+    const reply = { type: 'extension_ui_response', id: frame.id };
+    if (frame.method === 'select') {
+      const value = frame.options.find((s) => s === 'Add connection…' || s === 'Antigravity (agy)' || s.startsWith('Enter hostname'));
+      assert.ok(value, frame.title);
+      send({ ...reply, value });
+    } else if (frame.method === 'input') {
+      send({ ...reply, value: frame.title.includes('destination') ? 'new-host' : 'fixture-code' });
+    } else if (frame.method === 'confirm') {
+      assert.equal(frame.title, 'Sign in to agy?');
+      send({ ...reply, confirmed: true });
+    } else if (frame.method === 'notify') {
+      assert.notEqual(frame.notifyType, 'error', frame.message);
+      if (frame.message.startsWith('Connected to ')) return true;
+    }
+  });
+  assert.equal(await readFile(config.env.FIXTURE_AUTH_FILE, 'utf8'), 'signed in');
+  assert.ok(profilesIn(config.peers).some((p) => p.host === 'new-host' && p.models.some((m) => m.id === 'large')));
+});
+
+test('a prepared connection opens its session with the tools and instructions from the prompt', posix, async (t) => {
+  const config = await setup(t);
+  const previous = process.env.PATH;
+  process.env.PATH = config.env.PATH;
+  t.after(() => { process.env.PATH = previous; });
+  const log = path.join(config.root, 'sessions.log');
+  const profile = { ...peer, command: 'env', args: ['FIXTURE_SESSION_LOG=' + log, 'node', fixture] };
+  const conn = new Connection(profile);
+  t.after(() => conn.close());
+  for (let i = 0; !conn.prepared && !conn.error && i < 200; i++) await delay(15);
+  assert.ok(conn.prepared, conn.error?.message);
+  await assert.rejects(access(log), { code: 'ENOENT' });
+  conn.openPrepared([], { system: 'Follow the latest workspace instructions.' });
+  assert.ok((await conn.ready()).systemApplied);
+  assert.equal(await readFile(log, 'utf8'), 'new\n');
+});
+
 const textOf = (messages) => messages.flatMap((m) => m.content.map((b) => b.text || '')).join('');
 
 async function assertProcessStopped(pidFile) {

@@ -3,7 +3,7 @@ import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { sshAliases } from './lib/ssh-aliases.js';
 import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
-import { discover } from './lib/connection.js';
+import { discover, loginAgy } from './lib/connection.js';
 import { connectionName, driverName, profileKey, profilesIn, removeProfile, saveProfile } from './lib/profiles.js';
 import { RemoteTurns } from './lib/turn.js';
 
@@ -175,12 +175,25 @@ export default async function remoteModel(pi) {
         entry.type === 'custom' && entry.customType === checkpointEntry)?.data;
       return turns.stream(route.profile, route.model.id, model, context, options, mode, checkpoint);
     };
+    const peers = new Map([...routes.values()].map(({ profile }) => [profileKey(profile), profile]));
+    const auth = { name: 'SSH', resolve: async () => ({ auth: { apiKey: 'ssh-agent' }, source: 'SSH' }) };
+    if (!hidden && peers.values().next().value?.driver === 'agy') auth.login = async (interaction) => {
+      let profile = peers.values().next().value;
+      if (peers.size > 1) {
+        const id = await interaction.prompt({ type: 'select', message: 'Sign in on which SSH connection?',
+          options: [...peers].map(([id, p]) => ({ id, label: names.get(id), description: p.host })) });
+        profile = peers.get(id);
+      }
+      if (!profile) throw new Error('Sign-in cancelled.');
+      await loginAgy(profile, interaction);
+      turns.signedIn(profile);
+      // Pi persists one provider credential. The actual Google tokens belong to the selected peer.
+      return { type: 'api_key', key: 'ssh-agent' };
+    };
     pi.registerProvider({
       id: provider,
       name: provider,
-      auth: {
-        apiKey: { name: 'SSH', resolve: async () => ({ auth: { apiKey: 'ssh-agent' }, source: 'SSH' }) },
-      },
+      auth: { apiKey: auth },
       getModels: () => models,
       ...(hidden ? { filterModels: () => [] } : {}),
       stream,
@@ -336,6 +349,11 @@ export default async function remoteModel(pi) {
       aliases.set(alias, { connection, profile, prefix });
     }
   }
+  function prepareSelection(model, ctx) {
+    if (ctx.mode !== 'tui') return;
+    const selection = [...registeredProfiles].find(([name]) => belongsTo(model, name));
+    turns.prepare(selection?.[1], model?.id);
+  }
   pi.on('session_start', async (event, ctx) => {
     sessionManager = ctx.sessionManager;
     turns.workspaceCwd = ctx.cwd;
@@ -358,6 +376,7 @@ export default async function remoteModel(pi) {
       if (event.reason !== 'reload' && !ctx.sessionManager.getBranch().some((e) => e.type === 'message'))
         useRemoteDefault(ctx.model, ctx);
     }
+    prepareSelection(ctx.model, ctx);
     for (const alias of aliases.keys()) pi.unregisterProvider(alias);
     aliases.clear();
     if (invalid.length)
@@ -369,6 +388,7 @@ export default async function remoteModel(pi) {
       ctx.ui.setStatus('remote-model', 'Remote models: /remote-model to connect');
   });
   pi.on('model_select', ({ model, previousModel, source }, ctx) => {
+    prepareSelection(model, ctx);
     if (
       source !== 'restore' &&
       (model.id !== previousModel?.id || model.provider !== previousModel?.provider)
@@ -551,7 +571,19 @@ export default async function remoteModel(pi) {
         }
         if (!profile) return;
         ui.setStatus('remote-model', 'Connecting to ' + profile.host + '…');
-        const checked = await discover(profile);
+        let checked;
+        try {
+          checked = await discover(profile);
+        } catch (error) {
+          if (error.code !== 'AUTH_REQUIRED' || profile.driver !== 'agy') throw error;
+          if (!(await ui.confirm('Sign in to agy?', 'Google sign-in is required on ' + profile.host + '.'))) return;
+          await loginAgy(profile, {
+            notify: ({ url }) => ui.notify(url, 'info'),
+            prompt: ({ message, signal }) => ui.input(message, undefined, { signal }),
+          });
+          turns.signedIn(profile);
+          checked = await discover(profile);
+        }
         const expected = revisions.get(profileKey(profile) + '.json') ?? null;
         if (!(await applyCatalog(ctx, checked, expected))) return;
         ui.notify(
