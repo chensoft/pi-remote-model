@@ -10,6 +10,8 @@ Run a remote coding agent from Pi while keeping your project and its tools on th
 4. In Pi run `/remote-model`. Pick a host from your SSH config or enter `user@host`. Select **Antigravity (agy)** or **Custom ACP agent**. The wizard opens a probe session and saves the connection only after it receives the model catalog.
 5. Open `/model` and pick a model. The connection name defaults to the peer hostname. If that name is taken, Pi adds a suffix and saves the name for future sessions. If you previously used the model scope `buildbox/*`, use `agy/* buildbox` for Antigravity or `acp/* buildbox` for custom ACP agents. The management menu shows each connection’s SSH destination, executable, and arguments. If Pi uses a model scope, press Tab in `/model` to switch to **all** for the current catalog. Use `/remote-model` again to test and refresh or remove a connection. Saved models appear immediately after restart, including when the peer is offline. Starting a turn requires the peer to be reachable. An unsuccessful refresh keeps the saved model list. When removing the active connection, select a replacement model to continue.
 
+If Pi reports that a model name is ambiguous, select the driver and connection shown in `/model`. For example, use `pi --model 'acp/large buildbox'` to select the custom ACP model `large` on `buildbox`. An older command can also specify the connection explicitly with `pi --provider buildbox --model large`. If another provider owns that exact provider and model ID, use the driver form to select SSH.
+
 To distribute the package through npm, publish it under a name you control. Once published, users can run `pi install npm:pi-remote-model` if published under this name.
 
 ## What runs where

@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { sshAliases } from './lib/ssh-aliases.js';
-import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { getAgentDir, ModelRuntime, parseArgs, resolveCliModel } from '@earendil-works/pi-coding-agent';
 import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
 import { discover, loginAgy } from './lib/connection.js';
 import { connectionName, driverName, profileKey, profilesIn, removeProfile, saveProfile } from './lib/profiles.js';
@@ -119,12 +120,9 @@ export default async function remoteModel(pi) {
       entry.data?.peer === key && entry.data.model === modelId);
     return saved?.data.mode;
   }
-  const cliThinking = process.argv.some(
-    (arg, i, args) =>
-      arg === '--thinking' ||
-      arg.startsWith('--thinking=') ||
-      (args[i - 1] === '--model' && /:(off|minimal|low|medium|high|xhigh|max)$/.test(arg)),
-  );
+  const cli = parseArgs(process.argv.slice(2));
+  const cliThinking = cli.thinking || process.argv.some(arg => arg.startsWith('--thinking=')) ||
+    /:(off|minimal|low|medium|high|xhigh|max)$/.test(cli.model ?? '');
 
   function connectionId(p, registry) {
     const key = profileKey(p);
@@ -148,7 +146,7 @@ export default async function remoteModel(pi) {
     }
     return drivers.get(driver);
   }
-  function publish(provider, routes, hidden = false) {
+  function makeProvider(provider, routes) {
     const api = 'pi-remote-model-' + provider;
     const models = Array.from(routes, ([id, { profile, model }]) => {
       const thinkingLevelMap = thinkingMap(model.thinking);
@@ -177,7 +175,7 @@ export default async function remoteModel(pi) {
     };
     const peers = new Map([...routes.values()].map(({ profile }) => [profileKey(profile), profile]));
     const auth = { name: 'SSH', resolve: async () => ({ auth: { apiKey: 'ssh-agent' }, source: 'SSH' }) };
-    if (!hidden && peers.values().next().value?.driver === 'agy') auth.login = async (interaction) => {
+    if (peers.values().next().value?.driver === 'agy') auth.login = async (interaction) => {
       let profile = peers.values().next().value;
       if (peers.size > 1) {
         const id = await interaction.prompt({ type: 'select', message: 'Sign in on which SSH connection?',
@@ -190,15 +188,14 @@ export default async function remoteModel(pi) {
       // Pi persists one provider credential. The actual Google tokens belong to the selected peer.
       return { type: 'api_key', key: 'ssh-agent' };
     };
-    pi.registerProvider({
+    return {
       id: provider,
       name: provider,
       auth: { apiKey: auth },
       getModels: () => models,
-      ...(hidden ? { filterModels: () => [] } : {}),
       stream,
       streamSimple: stream,
-    });
+    };
   }
   // Pi renders the model ID followed by [provider]. The connection suffix also
   // distinguishes identical catalog IDs on different SSH peers.
@@ -209,7 +206,7 @@ export default async function remoteModel(pi) {
       if (profile.driver !== driver) continue;
       for (const model of profile.models) routes.set(model.id + ' ' + connection, { profile, model });
     }
-    if (routes.size) publish(provider, routes);
+    if (routes.size) pi.registerProvider(makeProvider(provider, routes));
     else pi.unregisterProvider(provider);
   }
   function useRemoteDefault(model, ctx) {
@@ -338,16 +335,84 @@ export default async function remoteModel(pi) {
     driverProvider(driver, startupRegistry);
     publishDriver(driver);
   }
-  // Older versions used the connection name or a profile hash as their provider.
-  // Keep both forms resolvable through CLI selection and saved-session restoration.
+  // Keep legacy selections as lookups. A connection name can also be another extension's provider.
   for (const [connection, profile] of registeredProfiles) {
-    for (const [alias, prefix] of [
-      [connection, ''],
-      ['remote-' + profileKey(profile), profile.hostname + '/'],
-    ]) {
-      publish(alias, new Map(profile.models.map((model) => [prefix + model.id, { profile, model }])), true);
-      aliases.set(alias, { connection, profile, prefix });
+    aliases.set(connection, { connection, profile, prefix: '' });
+    aliases.set('remote-' + profileKey(profile), { connection, profile, prefix: profile.hostname + '/' });
+  }
+  function legacyModel(registry, provider, id) {
+    const alias = aliases.get(provider);
+    if (!alias || !id?.startsWith(alias.prefix)) return;
+    return registry.find(drivers.get(alias.profile.driver), id.slice(alias.prefix.length) + ' ' + alias.connection);
+  }
+  function resolveLegacyCli(provider, registry) {
+    const alias = aliases.get(provider);
+    if (!alias) return;
+    const routes = new Map(alias.profile.models.map(model => [alias.prefix + model.id, { profile: alias.profile, model }]));
+    const legacy = makeProvider(provider, routes);
+    // Pi resolves from the complete catalog and consults credentials only to break ties.
+    // Let Pi apply its own longest-prefix, literal-ID, fuzzy and thinking-suffix rules.
+    const catalog = [...(registry?.getAll() ?? []), ...legacy.getModels()];
+    const result = resolveCliModel({
+      modelRuntime: {
+        getModels: () => catalog,
+        hasConfiguredAuth: id => id === provider || Boolean(registry?.hasConfiguredAuth({ provider: id })),
+      },
+      cliProvider: registry ? cli.provider : provider, cliModel: cli.model, cliThinking: cli.thinking,
+      inlineApiKey: cli.apiKey,
+    });
+    if (result.model?.provider === provider && !result.warning) return result;
+  }
+  function qualifiedLegacySelection(registry, selected) {
+    // A gateway can advertise the entire CLI reference as its literal model ID. Pi cannot
+    // check SSH authentication under the old name because only the driver owns credentials.
+    if (cli.provider || !cli.model?.includes('/') || !selected) return;
+    const provider = cli.model.split('/')[0].trim().toLowerCase();
+    const alias = aliases.get(provider);
+    if (!alias || selected.provider.toLowerCase() === provider) return;
+    const reference = cli.model.trim().toLowerCase();
+    const id = selected.id.toLowerCase();
+    if (reference !== id && reference.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, '') !== id) return;
+    const resolved = resolveLegacyCli(provider, registry);
+    if (resolved) return { target: registry.find(provider, resolved.model.id) ??
+      legacyModel(registry, provider, resolved.model.id), thinkingLevel: resolved.thinkingLevel };
+  }
+  // Pi resolves CLI references from the complete catalog before session_start. A private,
+  // lookup-only catalog can advertise the old provider/id pairs without owning those providers.
+  // The available catalog (including --list-models and scopes) contains only runnable models.
+  let cliCatalog;
+  const cliPeers = new Map();
+  if (cli.model && aliases.size) {
+    cliCatalog = 'pi-remote-model-lookup-' + randomUUID();
+    const models = [];
+    const explicitProvider = cli.provider?.toLowerCase();
+    const reference = cli.model.trim().toLowerCase();
+    const rawId = reference.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, '');
+    const prefixHint = reference.includes('/') ? reference.split('/')[0].trim() : undefined;
+    const namedProvider = explicitProvider ?? prefixHint;
+    const namedMatch = !explicitProvider && resolveLegacyCli(prefixHint);
+    for (const [provider, { profile, prefix }] of aliases) {
+      if (explicitProvider && provider !== explicitProvider) continue;
+      const routes = new Map(profile.models.map(model => [prefix + model.id, { profile, model }]));
+      if (provider === namedProvider) {
+        for (const model of makeProvider(provider, routes).getModels()) models.push({ ...model, api: cliCatalog });
+      }
+      if (explicitProvider || namedMatch) continue;
+      // Each legacy provider is an independently authenticated candidate for a bare ID.
+      // Pi can then report ambiguity before any provider receives the prompt.
+      const peerId = cliCatalog + '-' + provider;
+      const peer = makeProvider(peerId, routes);
+      const matches = peer.getModels().filter(model =>
+        model.id.toLowerCase().includes(rawId) || model.name.toLowerCase().includes(rawId));
+      if (!matches.length) continue;
+      pi.registerProvider({ ...peer, getModels: () => matches, filterModels: () => [] });
+      cliPeers.set(peerId, provider);
     }
+    pi.registerProvider({
+      ...makeProvider(cliCatalog, new Map()),
+      getModels: () => models,
+      filterModels: () => [],
+    });
   }
   function prepareSelection(model, ctx) {
     if (ctx.mode !== 'tui') return;
@@ -358,15 +423,56 @@ export default async function remoteModel(pi) {
     sessionManager = ctx.sessionManager;
     turns.workspaceCwd = ctx.cwd;
     const selected = ctx.model;
-    const alias = aliases.get(selected?.provider);
-    if (alias && selected.id.startsWith(alias.prefix)) {
-      const id = selected.id.slice(alias.prefix.length) + ' ' + alias.connection;
-      const model = ctx.modelRegistry.find(drivers.get(alias.profile.driver), id);
-      if (model) {
-        const level = pi.getThinkingLevel();
-        await pi.setModel(model);
-        if (selected.reasoning && model.thinkingLevelMap?.[level] != null) pi.setThinkingLevel(level);
+    let target, level = pi.getThinkingLevel();
+    if (cliCatalog) {
+      pi.unregisterProvider(cliCatalog);
+      for (const provider of cliPeers.keys()) pi.unregisterProvider(provider);
+      if (cliPeers.has(selected?.provider)) {
+        target = legacyModel(ctx.modelRegistry, cliPeers.get(selected.provider), selected.id);
+      } else if (selected?.api === cliCatalog) {
+        // A real provider's exact model has priority regardless of extension load order.
+        target = ctx.modelRegistry.getAll().find(m =>
+          m.provider.toLowerCase() === selected.provider.toLowerCase() && m.id.toLowerCase() === selected.id.toLowerCase()
+        ) ?? legacyModel(ctx.modelRegistry, selected.provider, selected.id);
+      } else if (event.reason !== 'reload') {
+        const named = qualifiedLegacySelection(ctx.modelRegistry, selected);
+        if (named) {
+          target = named.target;
+          level = named.thinkingLevel ?? level;
+        }
       }
+      cliCatalog = undefined;
+    }
+    if (aliases.size && !cli.model && event.reason !== 'reload') {
+      const branch = ctx.sessionManager.getBranch();
+      const hasHistory = branch.some(e => e.type === 'message');
+      let restored;
+      if (hasHistory) {
+        const saved = ctx.sessionManager.buildSessionProjection();
+        // A saved virtual selection survives its physical responses. A virtual fallback
+        // has no such selection on the saved branch.
+        const change = branch.findLast(e => e.type === 'model_change');
+        const selection = change && ctx.modelRegistry.find(change.provider, change.modelId)?.api === 'pi-virtual'
+          ? change : saved.model;
+        if (selection) {
+          const savedModel = ctx.modelRegistry.find(selection.provider, selection.modelId);
+          if (savedModel) restored = ctx.modelRegistry.hasConfiguredAuth(savedModel);
+          else target = legacyModel(ctx.modelRegistry, selection.provider, selection.modelId);
+        }
+        level = saved.thinkingLevel;
+      }
+      if (!target && !restored && (hasHistory || !ctx.scopedModels.length)) {
+        const { defaultProvider, defaultModel, modelThinkingLevels, defaultThinkingLevel } = pi.getSettings();
+        if (defaultProvider && !ctx.modelRegistry.find(defaultProvider, defaultModel)) {
+          target = legacyModel(ctx.modelRegistry, defaultProvider, defaultModel);
+          if (!hasHistory) level = modelThinkingLevels?.[defaultProvider + '/' + defaultModel] ?? defaultThinkingLevel;
+        }
+      }
+    }
+    if (target && target !== selected) {
+      await pi.setModel(target);
+      level = cli.thinking ?? level;
+      if (target.thinkingLevelMap?.[level] != null) pi.setThinkingLevel(level);
     }
     const current = ctx.model;
     if (current && [...drivers.values()].includes(current.provider)) {
@@ -377,8 +483,6 @@ export default async function remoteModel(pi) {
         useRemoteDefault(ctx.model, ctx);
     }
     prepareSelection(ctx.model, ctx);
-    for (const alias of aliases.keys()) pi.unregisterProvider(alias);
-    aliases.clear();
     if (invalid.length)
       ctx.ui.notify(
         'Skipped invalid remote connections: ' + invalid.join(', ') + '. Open /remote-model to manage them.',

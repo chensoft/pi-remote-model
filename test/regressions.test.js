@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -66,8 +66,8 @@ async function rpc(setup, initial, handle) {
       '--no-skills',
       ...(setup.tools ? ['--tools', setup.tools] : []),
       ...(setup.thinking ? ['--thinking', setup.thinking] : []),
-      '--model',
-      setup.model || setup.driver + '/large ' + hostname(),
+      ...(setup.provider ? ['--provider', setup.provider] : []),
+      ...(setup.model === null ? [] : ['--model', setup.model ?? setup.driver + '/large ' + hostname()]),
       '--mode',
       'rpc',
     ],
@@ -131,6 +131,143 @@ test('legacy selections resolve to distinct short connection names across restar
     });
     config.model = selected + '/large';
   }
+});
+
+test('legacy peer names preserve other extensions’ providers and exact model selections', posix, async (t) => {
+  const config = await setup(t);
+  saveProfile(config.peers, { ...peer, hostname: 'fixture-local',
+    models: [...peer.models, { id: 'reader', name: 'Reader' }] });
+  const local = path.join(config.root, 'local.mjs');
+  await writeFile(local, (await readFile(path.join(project, 'test', 'routing-extension.js'), 'utf8'))
+    .replace("name: 'Reader'", "name: 'Large reader'"));
+  for (const setup of [
+    { ...config, policy: local, model: 'acp/large fixture-local' },
+    { ...config, extension: local, model: 'fixture-local/reader' },
+    { ...config, policy: local, model: 'reader', provider: 'fixture-local' },
+    { ...config, policy: local, model: 'fixture-local/large' },
+    { ...config, policy: local, model: 'large' },
+    { ...config, extension: local, model: 'large', provider: 'fixture-local' },
+  ]) {
+    await rpc(setup, { type: 'get_available_models' }, (frame, send) => {
+      if (frame.command === 'get_available_models') {
+        const models = frame.data.models;
+        assert.deepEqual(models.filter(m => m.provider === 'fixture-local').map(m => m.id), ['reader']);
+        assert.ok(models.some(m => m.provider === 'acp' && m.id === 'large fixture-local'));
+        send({ type: 'get_state' });
+      } else if (frame.command === 'get_state') {
+        const expected = setup.model.endsWith('reader') ? ['fixture-local', 'reader'] : ['acp', 'large fixture-local'];
+        assert.deepEqual([frame.data.model.provider, frame.data.model.id], expected);
+        return true;
+      }
+    });
+  }
+  for (const flags of [['--model', 'fixture-local/large'], ['--provider', 'fixture-local', '--model', 'large']]) {
+    const listing = spawnSync('pi', ['-ne', '-e', project, '--list-models', ...flags],
+      { cwd: config.root, env: config.env, encoding: 'utf8' });
+    assert.equal(listing.status, 0, listing.stderr);
+    assert.doesNotMatch(listing.stderr, /Error:|not found|Unknown provider/i);
+    assert.match(listing.stdout, /^acp\s+large fixture-local/m);
+    assert.doesNotMatch(listing.stdout, /^fixture-local\s|pi-remote-model-lookup-/m);
+  }
+  const gateway = path.join(config.root, 'gateway.mjs');
+  await writeFile(gateway, (await readFile(local, 'utf8'))
+    .replaceAll('fixture-local', 'gateway').replace("id: 'reader'", "id: 'fixture-local/large'"));
+  for (const [provider, model] of [[undefined, 'fixture-local/large'], [undefined, ' fixture-local/large '],
+      ['gateway', 'fixture-local/large']]) {
+    const selection = await rpc({ ...config, extension: gateway, model, provider },
+      { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined);
+    assert.deepEqual([selection.provider, selection.id],
+      provider ? ['gateway', 'fixture-local/large'] : ['acp', 'large fixture-local']);
+  }
+  const second = path.join(config.root, 'second-gateway.mjs');
+  const providerOnly = (await readFile(gateway, 'utf8')).split('  pi.registerVirtualModel(')[0];
+  await writeFile(second, providerOnly.replaceAll("'gateway'", "'other-gateway'") + '}\n');
+  const gateways = { ...config, policy: second, extension: gateway };
+  for (const choice of [{ provider: 'fixture-local', model: 'large' }, { model: 'acp/large fixture-local' }]) {
+    const model = await rpc({ ...gateways, ...choice }, { type: 'get_state' },
+      frame => frame.command === 'get_state' ? frame.data.model : undefined);
+    assert.deepEqual([model.provider, model.id], ['acp', 'large fixture-local']);
+  }
+  await writeFile(second, providerOnly.replaceAll("'gateway'", "'other-gateway'")
+    .replace("id: 'fixture-local/large'", "id: 'large'") + '}\n');
+  await assert.rejects(rpc({ ...gateways, model: 'large' }, { type: 'get_state' },
+    frame => frame.command === 'get_state' ? frame.data.model : undefined), /ambiguous across providers/i);
+  saveProfile(config.peers, { ...peer, hostname: 'fixture-local',
+    models: [...peer.models, { id: 'tools/gpt', name: 'Tools GPT' }] });
+  saveProfile(config.peers, { ...peer, host: 'tools-peer', hostname: 'tools',
+    models: [{ id: 'large fixture-local', name: 'Other model' }] });
+  await writeFile(second, providerOnly.replaceAll("'gateway'", "'other-gateway'")
+    .replace("id: 'fixture-local/large'", "id: 'tools/gpt'") + '}\n');
+  for (const id of ['tools/gpt', 'large fixture-local']) {
+    await assert.rejects(rpc({ ...gateways, model: id }, { type: 'get_state' },
+      frame => frame.command === 'get_state' ? frame.data.model : undefined), /ambiguous across providers/i);
+  }
+  saveProfile(config.peers, { ...peer, hostname: 'fixture-local', models: [{ id: 'team/gpt', name: 'Team GPT' }] });
+  await writeFile(second, providerOnly.replaceAll("'gateway'", "'fixture-local/team'")
+    .replace("id: 'fixture-local/large'", "id: 'fixture-local/team/gpt'") + '}\n');
+  const nested = await rpc({ ...config, extension: second, model: 'fixture-local/team/gpt' },
+    { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined);
+  assert.deepEqual([nested.provider, nested.id], ['fixture-local/team', 'fixture-local/team/gpt']);
+  saveProfile(config.peers, { ...peer, host: 'other-peer', hostname: 'fixture-local',
+    models: [{ id: 'large', name: 'Large' }] });
+  await assert.rejects(rpc({ ...config, extension: gateway, model: 'fixture-local/large' },
+    { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined),
+    /ambiguous across providers/i);
+});
+
+test('saved legacy models migrate on resume and as a configured default', posix, async (t) => {
+  const config = await setup(t);
+  config.model = null;
+  config.sessionFile = path.join(config.root, 'legacy.jsonl');
+  const alias = 'remote-' + profileKey(peer);
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.stringify({
+    defaultProvider: alias, defaultModel: peer.hostname + '/large',
+  }));
+  const [first] = await runPrompt(config, 'Which model?');
+  assert.deepEqual([first.provider, first.model, first.stopReason], ['acp', 'large ' + peer.hostname, 'stop']);
+  const entries = (await readFile(config.sessionFile, 'utf8')).trimEnd().split('\n').map(JSON.parse);
+  for (const entry of entries) {
+    if (entry.type === 'message' && entry.message.role === 'assistant') {
+      entry.message.provider = peer.hostname;
+      entry.message.model = 'large';
+    } else if (entry.type === 'model_change') {
+      entry.provider = peer.hostname;
+      entry.modelId = 'large';
+    }
+  }
+  await writeFile(config.sessionFile, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+  config.extension = path.join(project, 'test', 'routing-extension.js');
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.stringify({
+    defaultProvider: 'fixture-router', defaultModel: 'auto',
+  }));
+  const [resumed] = await runPrompt(config, 'Which model?');
+  assert.deepEqual([resumed.provider, resumed.model, resumed.stopReason], [first.provider, first.model, 'stop']);
+  // A recorded virtual selection stays active after a response from its physical model.
+  for (const entry of entries.filter(e => e.type === 'model_change')) {
+    entry.provider = 'fixture-router';
+    entry.modelId = 'auto';
+  }
+  await writeFile(config.sessionFile, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const selected = await rpc(config, { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined);
+  assert.deepEqual([selected.provider, selected.id], ['fixture-router', 'auto']);
+
+  saveProfile(config.peers, { ...peer, models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }] });
+  for (const entry of entries) {
+    if (entry.type === 'model_change') entry.provider = 'missing';
+    if (entry.type === 'message' && entry.message.role === 'assistant') entry.message.provider = 'missing';
+  }
+  await writeFile(config.sessionFile, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.stringify({
+    defaultProvider: peer.hostname, defaultModel: 'b',
+  }));
+  const fallback = await rpc(config, { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined);
+  assert.deepEqual([fallback.provider, fallback.id], ['acp', 'b ' + peer.hostname]);
+  config.extension = path.join(config.root, 'expired.mjs');
+  await writeFile(config.extension, (await readFile(path.join(project, 'test', 'routing-extension.js'), 'utf8'))
+    .replaceAll('fixture-local', 'missing').replace("apiKey: 'test'", "apiKey: '$FIXTURE_MISSING_TOKEN'")
+    .replace("id: 'reader'", "id: 'large'"));
+  const unauthenticated = await rpc(config, { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined);
+  assert.deepEqual([unauthenticated.provider, unauthenticated.id], [fallback.provider, fallback.id]);
 });
 
 test('selecting a model shared by two peers starts SSH on the selected host', posix, async (t) => {
@@ -703,6 +840,44 @@ test('edited Pi history opens a fresh session with current and historical images
   const history = JSON.parse(second[1].text.slice('Previous Pi conversation (completed history):\n'.length));
   assert.deepEqual(history[0].content, ['Which model?', '[Attached history image 1]', '[Attached history image 2]']);
   assert.deepEqual(history[1].content, ['Edited assistant reply']);
+});
+
+test('timestamp changes keep a paused ACP prompt open', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.extension = path.join(config.root, 'retime-history.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('context_with_system', ({ messages }) => {
+    if (messages.some(m => m.role === 'toolResult')) return {messages: messages.map(m => ({...m, timestamp: 1}))};
+  });`);
+  await writeFile(path.join(config.root, 'marker.txt'), 'original result');
+  const replies = await runPrompt(config, 'Read marker.txt');
+  assert.equal(replies.at(-1).stopReason, 'stop', replies.at(-1).errorMessage);
+  assert.equal((await recordedPrompts(config)).length, 1);
+});
+
+test('editing Pi history during a tool call rebuilds from the edited transcript and completed result', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.env.FIXTURE_REPLAY_HISTORY = '1';
+  config.extension = path.join(config.root, 'edit-paused-history.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('context_with_system', ({ messages }) => {
+    if (messages.some(m => m.role === 'toolResult')) return {messages: messages.map(m =>
+      m.role === 'user' ? {...m, content: 'Summarize the completed read'} : m)};
+  });`);
+  await writeFile(path.join(config.root, 'marker.txt'), 'original result');
+  let executions = 0;
+  const replies = await runPrompt(config, 'Read marker.txt', (event) => {
+    if (event.type === 'tool_execution_start') executions++;
+  });
+  assert.equal(executions, 1);
+  const final = replies.at(-1);
+  assert.equal(final.stopReason, 'stop', final.errorMessage);
+  const history = JSON.parse(textOf([final]));
+  assert.deepEqual(history.map(m => m.role), ['user', 'assistant', 'toolResult']);
+  assert.equal(history[0].content, 'Summarize the completed read');
+  assert.deepEqual(history[2].content, ['original result']);
+  assert.equal(history[1].content.at(-1).id, history[2].toolCallId);
+  assert.equal((await recordedPrompts(config)).length, 2);
 });
 
 for (const viaLocal of [false, true]) {

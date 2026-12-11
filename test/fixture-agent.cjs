@@ -175,7 +175,7 @@ async function handle(m) {
     case 'session/prompt': {
       if (process.env.FIXTURE_PROMPT_LOG)
         fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
-      const prompt = m.params.prompt.at(-1)?.text;
+      const prompt = m.params.prompt.findLast(block => block.type === 'text')?.text;
       if (prompt?.startsWith('Account for ')) {
         const {cost, warning} = JSON.parse(prompt.slice('Account for '.length));
         send({method: 'session/update', params: {sessionId, update: {
@@ -198,7 +198,8 @@ async function handle(m) {
         result = { stopReason: 'end_turn' };
         break;
       }
-      if (prompt === 'Replay tool history') {
+      if (prompt === 'Replay tool history' ||
+          (prompt?.includes('The recorded tool calls already ran.') && process.env.FIXTURE_REPLAY_HISTORY)) {
         const prefix = 'Previous Pi conversation (completed history):\n';
         const history = m.params.prompt.find((b) => b.text?.startsWith(prefix));
         chunk(history.text.slice(prefix.length));
