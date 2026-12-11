@@ -34,13 +34,37 @@ let server,
   configOptions,
   model = 'small',
   receivedToolResult = false;
+function updateThinkingSelector() {
+  if (!process.env.FIXTURE_FEATURES) return;
+  const values = model === 'large' ? ['low', 'medium', 'high', 'xhigh'] : ['off', 'low'];
+  configOptions.splice(1, configOptions.length, {
+    type: 'select', category: 'thought_level', id: 'effort-' + model,
+    currentValue: model === 'large' ? 'high' : 'off', options: values.map((value) => ({ value, name: value })),
+  });
+  const budgets = model === 'large' ? ['2048', '4096'] : ['512', '1024'];
+  for (const [id, options] of [['max_output_tokens', budgets], ['context_size', ['32768', '65536']], ['temperature', ['0.5', '1']]]) {
+    configOptions.push({type: 'select', category: 'model_config', id, currentValue: options[0],
+      options: options.map((value) => ({ value, name: value }))});
+  }
+  configOptions.push({
+    id: 'workflow', type: 'select', category: 'mode', currentValue: 'default',
+    options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }],
+  });
+  if (process.env.FIXTURE_SAMPLING) {
+    configOptions.push({id: 'top_p', type: 'select', category: 'model_config', currentValue: '1',
+      options: ['0', '0.75', '1'].map((value) => ({value, name: value}))},
+      {id: 'do_sample', type: 'boolean', category: 'model_config', currentValue: true});
+  }
+
+}
 async function handle(m) {
   let result;
   switch (m.method) {
     case 'initialize':
+      if (process.env.FIXTURE_SAMPLING) assert.deepEqual(m.params.clientCapabilities.session.configOptions.boolean, {});
       result = {
         protocolVersion: 1,
-        agentCapabilities: { mcpCapabilities: { http: true } },
+        agentCapabilities: { mcpCapabilities: { http: true }, promptCapabilities: { image: !!process.env.FIXTURE_FEATURES } },
         agentInfo: { name: 'Fixture' },
       };
       break;
@@ -66,6 +90,7 @@ async function handle(m) {
         else result.configOptions[0].options = models;
       }
       configOptions = result.configOptions;
+      updateThinkingSelector();
       const initialSelector = process.env.FIXTURE_DELAYED_SELECTOR;
       if (initialSelector) {
         const partial = [{ ...configOptions[0], options: configOptions[0].options.slice(0, 1) }];
@@ -82,15 +107,43 @@ async function handle(m) {
       }
       break;
     case 'session/set_config_option':
+      if (m.params.configId === 'workflow') {
+        const mode = configOptions.find((o) => o.id === 'workflow');
+        if (!process.env.FIXTURE_REJECT_MODE) mode.currentValue = m.params.value;
+        result = { configOptions };
+        break;
+      }
+      if (process.env.FIXTURE_FEATURES && configOptions.some((o) => o.id === m.params.configId && o.category === 'model_config')) {
+        const parameter = configOptions.find((o) => o.id === m.params.configId);
+        if (parameter.type === 'boolean') {
+          assert.equal(m.params.type, 'boolean');
+          assert.equal(typeof m.params.value, 'boolean');
+        } else assert.ok(parameter.options.some((o) => o.value === m.params.value));
+        parameter.currentValue = m.params.value;
+        result = { configOptions };
+        break;
+      }
+      if (m.params.configId === 'effort-' + model && process.env.FIXTURE_FEATURES) {
+        assert.ok(configOptions[1].options.some((o) => o.value === m.params.value));
+        if (process.env.FIXTURE_FEATURES !== 'reject') configOptions[1].currentValue = m.params.value;
+        result = { configOptions };
+        break;
+      }
       if (model === m.params.value) throw new Error('Model was redundantly selected');
       model = m.params.value;
       configOptions[0].currentValue = model;
+      updateThinkingSelector();
       result = { configOptions };
       break;
     case 'session/prompt': {
       if (process.env.FIXTURE_PROMPT_LOG)
         fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
       const prompt = m.params.prompt.at(-1)?.text;
+      if (prompt === 'Which mode?') {
+        chunk(configOptions.find((o) => o.id === 'workflow').currentValue);
+        result = { stopReason: 'end_turn' };
+        break;
+      }
       if (process.env.FIXTURE_ROUTED && model === 'small') {
         chunk('Continued on ' + model);
         result = { stopReason: 'end_turn' };
@@ -100,6 +153,17 @@ async function handle(m) {
         const prefix = 'Previous Pi conversation (completed history):\n';
         const history = m.params.prompt.find((b) => b.text?.startsWith(prefix));
         chunk(history.text.slice(prefix.length));
+        result = { stopReason: 'end_turn' };
+        break;
+      }
+      if (prompt === 'Which parameters?') {
+        send({method:'session/update', params:{sessionId:'test',update:{sessionUpdate:'usage_update',size:32768,used:12,cost:{amount:0.015,currency:'USD'}}}});
+        chunk(JSON.stringify(configOptions.filter((o) => o.category === 'model_config').map((o) => [o.id, o.currentValue])));
+        result = {stopReason:'end_turn',usage:{inputTokens:12,outputTokens:6,thoughtTokens:3,totalTokens:18}};
+        break;
+      }
+      if (prompt === 'Which effort?') {
+        chunk(configOptions[1].currentValue);
         result = { stopReason: 'end_turn' };
         break;
       }
@@ -315,6 +379,13 @@ async function handle(m) {
         break;
       }
       const available = await call('tools/list', {});
+      if (prompt === 'Inspect custom tool') {
+        const advertised = available.tools.some((t) => t.name === 'workspace_marker');
+        const response = advertised && await call('tools/call', { name: 'workspace_marker', arguments: {} });
+        chunk(JSON.stringify({ advertised, response }));
+        result = { stopReason: 'end_turn' };
+        break;
+      }
       if (!available.tools.some((t) => t.name === 'read')) throw new Error('Pi read tool was not advertised');
       if (prompt === 'Inspect image result') {
         const read = await call('tools/call', { name: 'read', arguments: { path: 'marker.png' } });
@@ -335,7 +406,7 @@ async function handle(m) {
       const read = await call(
         'tools/call',
         wantsWrite
-          ? { name: 'write', arguments: { path: 'generated.txt', content: 'This write needs approval' } }
+          ? { name: 'write', arguments: { path: 'generated.txt', content: 'Workspace marker' } }
           : { name: 'read', arguments: { path: 'marker.txt' } },
       );
       receivedToolResult = !read.isError;

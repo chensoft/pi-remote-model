@@ -30,6 +30,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize':
       return reply({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } });
     case 'session/new':
+      if (scenario === 'early-usage' || scenario === 'delayed-usage') {
+        const usage = (sessionId, size) => ({
+          method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', size, used: 0 } },
+        });
+        if (scenario === 'early-usage')
+          return send(usage('session', 48000), usage('other', 96000), { id, result: { sessionId: 'session', configOptions: snapshot() } });
+        reply({ sessionId: 'session', configOptions: snapshot() });
+        return setTimeout(() => send(usage('session', 48000)), 30);
+      }
       if (['speed-selector-first', 'uncategorized-selector-first', 'speed-only'].includes(scenario)) {
         const speed = {
           id: 'model',

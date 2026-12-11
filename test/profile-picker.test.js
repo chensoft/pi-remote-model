@@ -117,9 +117,9 @@ test(
         '--mode',
         'rpc',
         '--model',
-        peer.hostname + '/old',
+        'acp/old ' + peer.hostname,
         '--models',
-        peer.hostname + '/*',
+        'acp/* ' + peer.hostname,
       ],
       {
         cwd: root,
@@ -148,8 +148,8 @@ test(
         }
       } else if (frame.id === 'after') {
         const ids = frame.data.models.map((model) => model.id);
-        assert.ok(ids.includes(peer.hostname + '/new'));
-        assert.ok(!ids.includes(peer.hostname + '/old'));
+        assert.ok(ids.includes('new ' + peer.hostname));
+        assert.ok(!ids.includes('old ' + peer.hostname));
         return;
       }
     }

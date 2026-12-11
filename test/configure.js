@@ -35,7 +35,7 @@ export async function configure(flags, options, peer, fixture) {
         }
       } else if (m.type === 'response' && m.id === 'models') {
         assert.ok(
-          m.data.models.some((model) => model.id.endsWith('/large') && model.name.endsWith(' · Large')),
+          m.data.models.some((model) => model.provider === 'acp' && model.id.startsWith('large ') && model.name === 'Large'),
         );
         return;
       } else if (m.type === 'response' && !m.success) throw new Error(m.error);

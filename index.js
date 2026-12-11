@@ -1,9 +1,29 @@
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { sshAliases } from './lib/ssh-aliases.js';
-import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { getAgentDir, ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
 import { discover } from './lib/connection.js';
-import { profileKey, profilesIn, removeProfile, saveProfile } from './lib/profiles.js';
+import { connectionName, driverName, profileKey, profilesIn, removeProfile, saveProfile } from './lib/profiles.js';
 import { RemoteTurns } from './lib/turn.js';
+
+const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+function thinkingMap(selector) {
+  if (!selector) return;
+  const map = Object.fromEntries(thinkingLevels.map((level) => [level, null]));
+  for (const { value, name } of selector.options) {
+    for (const label of [value, name]) {
+      const normalized = label?.toLowerCase().replace(/[ _-]+/g, '');
+      const level =
+        normalized === 'none' ? 'off' : ['extra', 'extrahigh'].includes(normalized) ? 'xhigh' : normalized;
+      if (thinkingLevels.includes(level)) {
+        map[level] ??= value;
+        break;
+      }
+    }
+  }
+  return Object.values(map).some((value) => value !== null) ? map : undefined;
+}
 
 async function askProfile(ui) {
   const manual = 'Enter hostname or SSH alias…';
@@ -39,42 +59,153 @@ async function askProfile(ui) {
   return { host, driver: 'acp', command, args };
 }
 
-export default function remoteModel(pi) {
+export default async function remoteModel(pi) {
   const dir = join(getAgentDir(), 'remote-model', 'peers');
   const turns = new RemoteTurns();
   const registeredProfiles = new Map();
-  const providerId = (p) => 'remote-' + profileKey(p);
-  function register(p) {
-    const provider = providerId(p);
-    const prefix = p.hostname + '/';
-    const label = p.host + ' · ' + p.driver + ' ' + JSON.stringify([p.command, ...p.args]);
-    pi.registerProvider(provider, {
-      name: 'Remote · ' + p.hostname + ' · ' + p.command,
-      api: 'pi-remote-model-' + profileKey(p),
-      baseUrl: 'ssh://' + p.host,
-      apiKey: 'ssh-agent',
-      models: p.models.map((m) => ({
-        id: prefix + m.id,
-        name: p.hostname + ' · ' + m.name,
-        label,
-        reasoning: false,
-        input: ['text'],
+  const names = new Map();
+  const invalid = [];
+  const saved = profilesIn(dir, (name) => invalid.push(name));
+  // CLI model selection runs before session_start supplies the live model registry.
+  const startupRegistry = saved.length ? await ModelRuntime.create({ refreshOnCreate: false }) : undefined;
+  const drivers = new Map();
+  const aliases = new Map();
+  let sessionManager;
+  const modeEntry = 'remote-model-mode';
+  function selectedMode(profile, modelId) {
+    const key = profileKey(profile);
+    const saved = sessionManager?.getBranch().findLast((entry) =>
+      entry.type === 'custom' && entry.customType === modeEntry &&
+      entry.data?.peer === key && entry.data.model === modelId);
+    return saved?.data.mode;
+  }
+  const cliThinking = process.argv.some(
+    (arg, i, args) =>
+      arg === '--thinking' ||
+      arg.startsWith('--thinking=') ||
+      (args[i - 1] === '--model' && /:(off|minimal|low|medium|high|xhigh|max)$/.test(arg)),
+  );
+
+  function connectionId(p, registry) {
+    const key = profileKey(p);
+    if (!names.has(key))
+      names.set(
+        key,
+        connectionName(dir, p, (id) => Boolean(registry.getProvider(id))),
+      );
+    return names.get(key);
+  }
+  function driverProvider(driver, registry) {
+    if (!drivers.has(driver)) {
+      const name = driverName(dir, driver, (id) => {
+        const provider = registry.getProvider(id);
+        if (!provider) return false;
+        // A models.json override alone creates an empty provider until this extension registers it.
+        return getBuiltinProviders().includes(id) || registry.getRegisteredProviderIds().includes(id) ||
+          (provider.getAllModels?.() ?? provider.getModels()).length > 0;
+      });
+      drivers.set(driver, name);
+    }
+    return drivers.get(driver);
+  }
+  function publish(provider, routes, hidden = false) {
+    const api = 'pi-remote-model-' + provider;
+    const models = Array.from(routes, ([id, { profile, model }]) => {
+      const thinkingLevelMap = thinkingMap(model.thinking);
+      return {
+        id,
+        name: model.name,
+        provider,
+        api,
+        baseUrl: 'ssh://' + profile.host,
+        reasoning: Boolean(thinkingLevelMap),
+        thinkingLevelMap,
+        input: model.image ? ['text', 'image'] : ['text'],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 65536,
-        maxTokens: 8192,
-      })),
-      streamSimple: (model, context, options) =>
-        turns.stream(p, model.id.slice(prefix.length), model, context, options),
+        // Pi uses 128000 for custom-model compaction and 0 for an unknown output limit.
+        contextWindow: model.contextWindow ?? 128000,
+        maxTokens: model.maxTokens ?? 0,
+      };
     });
-    registeredProfiles.set(provider, p);
+    const stream = (model, context, options) => {
+      const route = routes.get(model.id);
+      if (!route) throw new Error('Remote model is no longer available: ' + model.id);
+      const mode = selectedMode(route.profile, route.model.id);
+      return turns.stream(route.profile, route.model.id, model, context, options, mode);
+    };
+    pi.registerProvider({
+      id: provider,
+      name: provider,
+      auth: {
+        apiKey: { name: 'SSH', resolve: async () => ({ auth: { apiKey: 'ssh-agent' }, source: 'SSH' }) },
+      },
+      getModels: () => models,
+      ...(hidden ? { filterModels: () => [] } : {}),
+      stream,
+      streamSimple: stream,
+    });
   }
-  function unregister(provider) {
-    pi.unregisterProvider(provider);
-    registeredProfiles.delete(provider);
+  // Pi renders the model ID followed by [provider]. The connection suffix also
+  // distinguishes identical catalog IDs on different SSH peers.
+  function publishDriver(driver) {
+    const provider = drivers.get(driver);
+    const routes = new Map();
+    for (const [connection, profile] of registeredProfiles) {
+      if (profile.driver !== driver) continue;
+      for (const model of profile.models) routes.set(model.id + ' ' + connection, { profile, model });
+    }
+    if (routes.size) publish(provider, routes);
+    else pi.unregisterProvider(provider);
   }
-  async function switchBeforeRemoval(ctx, provider) {
-    if (ctx.model?.provider !== provider) return true;
-    const choices = ctx.modelRegistry.getAvailable().filter((model) => model.provider !== provider);
+  function useRemoteDefault(model, ctx) {
+    if (!model?.reasoning || cliThinking) return;
+    const settings = pi.getSettings();
+    if (settings.defaultThinkingLevel || settings.modelThinkingLevels?.[model.provider + '/' + model.id])
+      return;
+    if (
+      ctx.scopedModels.some(
+        (item) => item.thinkingLevel && item.model.id === model.id && item.model.provider === model.provider,
+      )
+    )
+      return;
+    for (const [connection, profile] of registeredProfiles) {
+      if (!belongsTo(model, connection)) continue;
+      const entry = profile.models.find((m) => m.id + ' ' + connection === model.id);
+      const current = entry?.thinking?.current;
+      const level = thinkingLevels.find(
+        (key) => current !== undefined && model.thinkingLevelMap?.[key] === current,
+      );
+      if (level) pi.setThinkingLevel(level);
+      return;
+    }
+  }
+  async function updateActiveModel(model, ctx) {
+    const previous = ctx.model;
+    const same = previous?.provider === model.provider && previous.id === model.id;
+    const level = pi.getThinkingLevel();
+    if (!(await pi.setModel(model))) throw new Error('Could not select the updated remote model.');
+    if (!same) return;
+    if (previous.reasoning) pi.setThinkingLevel(level);
+    else useRemoteDefault(model, ctx);
+  }
+  function register(profile, connection) {
+    registeredProfiles.set(connection, profile);
+    publishDriver(profile.driver);
+  }
+  function unregister(connection) {
+    const profile = registeredProfiles.get(connection);
+    if (!profile) return;
+    registeredProfiles.delete(connection);
+    names.delete(profileKey(profile));
+    publishDriver(profile.driver);
+  }
+  function belongsTo(model, connection) {
+    const profile = registeredProfiles.get(connection);
+    return profile && model?.provider === drivers.get(profile.driver) && model.id.endsWith(' ' + connection);
+  }
+  async function switchBeforeRemoval(ctx, connection) {
+    if (!belongsTo(ctx.model, connection)) return true;
+    const choices = ctx.modelRegistry.getAvailable().filter((model) => !belongsTo(model, connection));
     if (!choices.length) {
       ctx.ui.notify('This connection is in use. Configure another model before removing it.', 'warning');
       return false;
@@ -90,64 +221,102 @@ export default function remoteModel(pi) {
     return ctx.scopedModels.length ? ' In /model, switch the scope to all to see the current catalog.' : '';
   }
 
-  async function removeConnection(ctx, provider, removeFile) {
+  async function removeConnection(ctx, connection, removeFile) {
     const original = ctx.model;
+    const originalLevel = pi.getThinkingLevel();
     try {
-      if (!(await switchBeforeRemoval(ctx, provider))) return;
+      if (!(await switchBeforeRemoval(ctx, connection))) return;
       removeFile();
     } catch (error) {
-      if (original?.provider === provider && ctx.model?.provider !== provider) {
+      if (belongsTo(original, connection) && !belongsTo(ctx.model, connection)) {
         if (!(await pi.setModel(original))) {
           throw new Error(error.message + ' Could not restore the previous model.');
         }
+        pi.setThinkingLevel(originalLevel);
       }
       throw error;
     }
-    unregister(provider);
+    unregister(connection);
     ctx.ui.notify('Connection removed.' + pickerHint(ctx), 'info');
   }
 
   async function applyCatalog(ctx, checked, expected) {
-    const provider = providerId(checked);
-    const previous = registeredProfiles.get(provider);
+    const connection = connectionId(checked, ctx.modelRegistry);
+    const provider = driverProvider(checked.driver, ctx.modelRegistry);
+    const previous = registeredProfiles.get(connection);
     const active = ctx.model;
+    const previousLevel = pi.getThinkingLevel();
     let replacement;
-    if (
-      active?.provider === provider &&
-      !checked.models.some((m) => checked.hostname + '/' + m.id === active.id)
-    ) {
-      // A hostname change preserves the underlying agent and its selected model.
-      const same = previous?.models.find((m) => previous.hostname + '/' + m.id === active.id);
-      replacement = checked.models.find((m) => m.id === same?.id)?.id;
-      if (!replacement) {
-        replacement = await ctx.ui.select(
-          'Select a replacement for the active remote model',
-          checked.models.map((m) => m.id),
-        );
-        if (!replacement) return false;
-      }
+    if (belongsTo(active, connection) && !checked.models.some((m) => m.id + ' ' + connection === active.id)) {
+      replacement = await ctx.ui.select(
+        'Select a replacement for the active remote model',
+        checked.models.map((m) => m.id),
+      );
+      if (!replacement) return false;
     }
-    register(checked);
     try {
-      if (replacement) {
-        const model = ctx.modelRegistry.find(provider, checked.hostname + '/' + replacement);
-        if (!model || !(await pi.setModel(model)))
-          throw new Error('Could not switch to the refreshed model.');
+      register(checked, connection);
+      await ctx.modelRegistry.refresh({ providers: [provider], allowNetwork: false });
+      if (belongsTo(active, connection)) {
+        const model = ctx.modelRegistry.find(
+          provider,
+          replacement ? replacement + ' ' + connection : active.id,
+        );
+        if (!model) throw new Error('Could not find the refreshed model.');
+        await updateActiveModel(model, ctx);
       }
       saveProfile(dir, checked, expected);
     } catch (error) {
-      if (previous) register(previous);
-      else unregister(provider);
-      if (replacement && previous && ctx.model?.id !== active.id && !(await pi.setModel(active))) {
-        throw new Error(error.message + ' Could not restore the previous model.');
+      if (previous) register(previous, connection);
+      else unregister(connection);
+      if (previous && belongsTo(active, connection) && ctx.model !== active) {
+        if (!(await pi.setModel(active)))
+          throw new Error(error.message + ' Could not restore the previous model.');
+        pi.setThinkingLevel(previousLevel);
       }
       throw error;
     }
     return true;
   }
-  const invalid = [];
-  for (const p of profilesIn(dir, (name) => invalid.push(name))) register(p);
-  pi.on('session_start', (_event, ctx) => {
+  for (const p of saved) registeredProfiles.set(connectionId(p, startupRegistry), p);
+  for (const driver of new Set(saved.map((p) => p.driver))) {
+    driverProvider(driver, startupRegistry);
+    publishDriver(driver);
+  }
+  // Older versions used the connection name or a profile hash as their provider.
+  // Keep both forms resolvable through CLI selection and saved-session restoration.
+  for (const [connection, profile] of registeredProfiles) {
+    for (const [alias, prefix] of [
+      [connection, ''],
+      ['remote-' + profileKey(profile), profile.hostname + '/'],
+    ]) {
+      publish(alias, new Map(profile.models.map((model) => [prefix + model.id, { profile, model }])), true);
+      aliases.set(alias, { connection, profile, prefix });
+    }
+  }
+  pi.on('session_start', async (event, ctx) => {
+    sessionManager = ctx.sessionManager;
+    const selected = ctx.model;
+    const alias = aliases.get(selected?.provider);
+    if (alias && selected.id.startsWith(alias.prefix)) {
+      const id = selected.id.slice(alias.prefix.length) + ' ' + alias.connection;
+      const model = ctx.modelRegistry.find(drivers.get(alias.profile.driver), id);
+      if (model) {
+        const level = pi.getThinkingLevel();
+        await pi.setModel(model);
+        if (selected.reasoning && model.thinkingLevelMap?.[level] != null) pi.setThinkingLevel(level);
+      }
+    }
+    const current = ctx.model;
+    if (current && [...drivers.values()].includes(current.provider)) {
+      const registered = ctx.modelRegistry.find(current.provider, current.id);
+      if (registered && current !== registered && event.reason === 'reload')
+        await updateActiveModel(registered, ctx);
+      if (event.reason !== 'reload' && !ctx.sessionManager.getBranch().some((e) => e.type === 'message'))
+        useRemoteDefault(ctx.model, ctx);
+    }
+    for (const alias of aliases.keys()) pi.unregisterProvider(alias);
+    aliases.clear();
     if (invalid.length)
       ctx.ui.notify(
         'Skipped invalid remote connections: ' + invalid.join(', ') + '. Open /remote-model to manage them.',
@@ -156,8 +325,32 @@ export default function remoteModel(pi) {
     if (ctx.hasUI && !profilesIn(dir).length)
       ctx.ui.setStatus('remote-model', 'Remote models: /remote-model to connect');
   });
+  pi.on('model_select', ({ model, previousModel, source }, ctx) => {
+    if (
+      source !== 'restore' &&
+      (model.id !== previousModel?.id || model.provider !== previousModel?.provider)
+    )
+      useRemoteDefault(model, ctx);
+  });
   pi.on('session_shutdown', () => turns.closeAll());
-  pi.on('agent_end', () => turns.closeAll());
+  pi.on('agent_end', async (_event, ctx) => {
+    turns.closeAll();
+    const observed = new Map(turns.contextWindows);
+    turns.contextWindows.clear();
+    for (const [profile, windows] of observed) {
+      const models = profile.models.map((model) => {
+        const contextWindow = windows.get(model.id);
+        return contextWindow && contextWindow !== model.contextWindow ? { ...model, contextWindow } : model;
+      });
+      if (models.every((model, i) => model === profile.models[i])) continue;
+      const key = profileKey(profile);
+      if (registeredProfiles.get(names.get(key)) !== profile) continue;
+      const revisions = new Map();
+      const saved = profilesIn(dir, undefined, revisions).find((candidate) => profileKey(candidate) === key);
+      if (!isDeepStrictEqual(saved, profile)) continue;
+      await applyCatalog(ctx, { ...profile, models }, revisions.get(key + '.json'));
+    }
+  });
   pi.on('message_start', ({ message }) => {
     if (message.role !== 'assistant') return;
     // A router can send the continuation to a provider outside this extension.
@@ -177,20 +370,7 @@ export default function remoteModel(pi) {
     const cancelled = { block: true, reason: 'The remote tool request was cancelled.' };
     if (!signal || signal.aborted || ctx.signal?.aborted) return cancelled;
     try {
-      if (['bash', 'powershell', 'write', 'edit'].includes(event.toolName)) {
-        if (!ctx.hasUI)
-          return { block: true, reason: 'This remote operation needs approval in interactive Pi.' };
-        const approved = await ctx.ui.confirm(
-          'Remote agent requests local ' + event.toolName,
-          JSON.stringify(event.input, null, 2),
-          {
-            signal: ctx.signal ? AbortSignal.any([signal, ctx.signal]) : signal,
-          },
-        );
-        if (signal.aborted || ctx.signal?.aborted) return cancelled;
-        if (!approved) return { block: true, reason: 'Local user declined the operation.' };
-      }
-      // Recheck on the peer after the dialog: cancellation may still be crossing the SSH link.
+      // Check that the peer still wants the tool before Pi starts local execution.
       if (
         !(await connection.admitTool(event.toolCallId, ctx.signal)) ||
         signal.aborted ||
@@ -213,6 +393,46 @@ export default function remoteModel(pi) {
         ?.controller.signal.removeEventListener('abort', entry.interrupt);
   });
 
+  pi.registerCommand('remote-mode', {
+    description: 'Choose the active remote model’s session mode, or use --reset to follow the agent default',
+    handler: async (args, ctx) => {
+      const ui = ctx.ui;
+      if (!ctx.isIdle()) return ui.notify('Finish the active turn before changing mode.', 'warning');
+      const active = ctx.model;
+      for (const [connection, profile] of registeredProfiles) {
+        if (!belongsTo(active, connection)) continue;
+        const model = profile.models.find((item) => item.id + ' ' + connection === active.id);
+        if (!model) continue;
+        try {
+          let mode = args.trim();
+          if (mode !== '--reset') {
+            const selector = model.mode ??
+              (await discover(profile)).models.find((item) => item.id === model.id)?.mode;
+            if (!selector) return ui.notify('This model does not advertise a session mode.', 'info');
+            if (!mode) {
+              const current = selectedMode(profile, model.id);
+              const labels = selector.options.map(({ name, value }) =>
+                name && name.toLowerCase() !== value.toLowerCase() ? name + ' (' + value + ')' : value);
+              const choices = ['Use agent default (' + selector.current + ')', ...labels];
+              const picked = await ui.select('Remote mode · ' + (current ?? selector.current), choices);
+              if (picked === undefined) return;
+              const i = choices.indexOf(picked);
+              mode = i === 0 ? '--reset' : selector.options[i - 1].value;
+            }
+            if (mode !== '--reset' && !selector.options.some((o) => o.value === mode))
+              return ui.notify('Available remote modes: ' + selector.options.map((o) => o.value).join(', '), 'warning');
+          }
+          const reset = mode === '--reset';
+          pi.appendEntry(modeEntry, { peer: profileKey(profile), model: model.id, mode: reset ? undefined : mode });
+          return ui.notify(reset ? 'Using the remote agent default.' : 'Remote mode for the next prompt: ' + mode, 'info');
+        } catch (error) {
+          return ui.notify('Remote mode: ' + error.message, 'error');
+        }
+      }
+      ui.notify('Select a remote model in /model first.', 'info');
+    },
+  });
+
   let managing = false;
   pi.registerCommand('remote-model', {
     description: 'Connect an SSH agent, manage remote models, or refresh the model picker',
@@ -229,7 +449,7 @@ export default function remoteModel(pi) {
         const add = 'Add connection…';
         const labels = peers.map(
           (p) =>
-            `${p.hostname} · ${p.host} · ${p.driver} ${JSON.stringify([p.command, ...p.args])} (${p.models.length} models)`,
+            `${names.get(profileKey(p)) || p.hostname} · ${p.host} · ${p.driver} ${JSON.stringify([p.command, ...p.args])} (${p.models.length} models)`,
         );
         const damagedLabels = damaged.map((name) => 'Invalid connection · ' + name);
         const selection =
@@ -241,7 +461,7 @@ export default function remoteModel(pi) {
           const name = damaged[damagedLabels.indexOf(selection)];
           if (await ui.confirm('Remove invalid connection?', name)) {
             const key = name.slice(0, -'.json'.length);
-            await removeConnection(ctx, 'remote-' + key, () =>
+            await removeConnection(ctx, names.get(key), () =>
               removeProfile(dir, key, revisions.get(name) ?? null),
             );
           }
@@ -265,7 +485,7 @@ export default function remoteModel(pi) {
             )
               return;
             const name = profileKey(profile) + '.json';
-            await removeConnection(ctx, providerId(profile), () =>
+            await removeConnection(ctx, names.get(profileKey(profile)), () =>
               removeProfile(dir, profile, revisions.get(name) ?? null),
             );
             return;

@@ -2,7 +2,6 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 
 export default function (pi) {
   const remote = process.env.FIXTURE_ROUTED;
-  const hostname = process.env.FIXTURE_HOSTNAME;
   pi.registerProvider('fixture-local', {
     baseUrl: 'http://fixture.invalid',
     api: 'fixture-local',
@@ -47,11 +46,11 @@ export default function (pi) {
     id: 'auto',
     name: 'Test router',
     route(request, ctx) {
-      if (process.env.FIXTURE_ROUTE_LOCAL && request.previous?.model.id === hostname + '/large') {
+      if (process.env.FIXTURE_ROUTE_LOCAL && request.previous?.model.provider === 'acp' && request.previous.model.id === 'large ' + remote) {
         return { model: ctx.modelRegistry.find('fixture-local', 'reader'), thinkingLevel: 'off' };
       }
       const id = request.reason === 'user' ? 'large' : 'small';
-      return { model: ctx.modelRegistry.find(remote, hostname + '/' + id), thinkingLevel: 'off' };
+      return { model: ctx.modelRegistry.find('acp', id + ' ' + remote), thinkingLevel: 'off' };
     },
   });
 }

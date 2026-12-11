@@ -7,7 +7,7 @@ import test from 'node:test';
 const peer = fileURLToPath(new URL('../lib/peer.cjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./model-selection-agent.cjs', import.meta.url));
 
-async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}) {
+async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}, discoverCapabilities = false) {
   const child = spawn(process.execPath, [peer], { stdio: ['pipe', 'pipe', 'inherit'] });
   const done = new Promise((resolve) => child.once('close', resolve));
   const reader = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -27,6 +27,7 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
   send({
     type: 'open',
     tools: [],
+    discoverCapabilities,
     profile: { driver: 'acp', command: process.execPath, args: [fixture, scenario], ...profile },
   });
   const ready = await next();
@@ -42,6 +43,13 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
       send({ type: 'prompt', model, prompt: [{ type: 'text', text: 'Which model?' }] });
     },
   };
+}
+
+for (const scenario of ['early-usage', 'delayed-usage']) {
+  test('initial discovery assigns the reported window only to the active model: ' + scenario, async (t) => {
+    const { ready } = await openPeer(t, scenario, undefined, {}, true);
+    assert.deepEqual(ready.models.map((model) => model.contextWindow), [48000, undefined]);
+  });
 }
 
 for (const scenario of ['rejected-selection', 'delayed-conflict', 'ack-then-fallback', 'mid-turn-fallback']) {

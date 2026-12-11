@@ -1,0 +1,20 @@
+# Native Pi model parity
+
+Use the following comparison order when the user refers to an item by number. The reference is a model called through a native Pi provider, regardless of where inference runs.
+
+1. Thinking levels
+2. Images and attachments
+3. Context window and output limits
+4. Generation parameters
+5. Sessions and conversation history
+6. Available tools
+7. Workspace files and permissions
+8. Streaming and steering
+9. Usage and cost
+10. Authentication, latency, and offline behavior
+
+For item 2, compare the content Pi actually passes to a chat provider. Pi 1.9 user messages and tool results carry text and images. The CLI includes text file contents in the prompt and passes supported image files as image blocks. A vision-capable peer should receive those image blocks, including images from history, steering, and tool results. ACP also supports audio and embedded resources, but Pi 1.9 chat has no corresponding native attachment block.
+
+For item 3, compare the selected agent's active context window and largest selectable output budget. A budget selected for one request can be smaller than the catalog maximum. Local testing with agy 1.5.28 and `gemini-4-hydrogen` returned a 1,048,576-token context window through ACP. Its ACP session and CLI model catalog omitted the output ceiling, which Pi 1.9 lists as `0` when registered as unknown.
+
+For item 4, use Pi sampling overrides and explicit request parameters for controls exposed by the selected ACP agent. Session mode is a separate ACP selector. Local agy 1.5.28 advertised `default`, `accept-edits`, `auto`, and `plan` for Hydrogen. The agent controlled sampling and output length internally.
