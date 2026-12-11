@@ -86,6 +86,10 @@ async function handle(m) {
       sessionId = 'forked';
       // Use the same model and tool configuration for the new independent session.
     case 'session/new':
+      if (process.env.FIXTURE_OPEN_COST) {
+        send({method: 'session/update', params: {sessionId, update: {sessionUpdate: 'usage_update',
+          used: 0, size: 32768, cost: JSON.parse(process.env.FIXTURE_OPEN_COST)}}});
+      }
       if (process.env.FIXTURE_SESSION_LOG) {
         assert.equal(m.params.systemPrompt.mode, 'append');
         assert.ok(m.params.systemPrompt.content[0].text);
@@ -161,6 +165,18 @@ async function handle(m) {
       if (process.env.FIXTURE_PROMPT_LOG)
         fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
       const prompt = m.params.prompt.at(-1)?.text;
+      if (prompt?.startsWith('Account for ')) {
+        const {cost, warning} = JSON.parse(prompt.slice('Account for '.length));
+        send({method: 'session/update', params: {sessionId, update: {
+          sessionUpdate: 'usage_update', used: 8, size: 32768, cost,
+        }}});
+        chunk(warning ? '\n⚠ You have exhausted your quota\n' : 'Finished');
+        result = {stopReason: 'end_turn', usage: {
+          inputTokens: 100, cachedReadTokens: 40, cachedWriteTokens: 20,
+          outputTokens: 10, thoughtTokens: 2, totalTokens: 110,
+        }};
+        break;
+      }
       if (prompt === 'Which mode?') {
         chunk(configOptions.find((o) => o.id === 'workflow').currentValue);
         result = { stopReason: 'end_turn' };

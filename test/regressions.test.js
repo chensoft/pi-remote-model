@@ -297,29 +297,82 @@ const imagePlaceholder = {
   type: 'text',
   text: '[Image omitted because this model accepts text input only.]',
 };
-test('Pi accounts for inclusive and separate ACP cache counters', posix, async (t) => {
+test('Pi accounts for inclusive and separate ACP cache and reasoning counters', posix, async (t) => {
   const config = await setup(t);
-  for (const [inputTokens, totalTokens, expectedInput, expectedTotal] of [
-    [100, 110, 30, 110],
-    [100, 180, 100, 180],
-    [100, undefined, 30, 110],
-    [30, undefined, 30, 110],
+  for (const [inputTokens, totalTokens, thoughtTokens, expectedInput, expectedOutput, expectedTotal] of [
+    [100, 110, 2, 30, 10, 110],
+    [100, 180, 2, 100, 10, 180],
+    [100, 112, 2, 30, 12, 112],
+    [100, 182, 2, 100, 12, 182],
+    [100, undefined, undefined, 30, 10, 110],
+    [30, undefined, 20, 30, 30, 130],
   ]) {
     config.env.FIXTURE_USAGE = JSON.stringify({
       inputTokens,
       outputTokens: 10,
       cachedReadTokens: 40,
       cachedWriteTokens: 30,
+      thoughtTokens,
       totalTokens,
     });
     const [reply] = await runPrompt(config, 'Which model?');
     assert.equal(reply.stopReason, 'stop', reply.errorMessage);
-    const { input, output, cacheRead, cacheWrite, totalTokens: total } = reply.usage;
+    const { input, output, cacheRead, cacheWrite, reasoning, totalTokens: total } = reply.usage;
     assert.deepEqual(
-      [input, output, cacheRead, cacheWrite, total],
-      [expectedInput, 10, 40, 30, expectedTotal],
+      [input, output, cacheRead, cacheWrite, reasoning, total],
+      [expectedInput, expectedOutput, 40, 30, thoughtTokens, expectedTotal],
     );
   }
+});
+
+test('Pi estimates remote costs at model override rates and prefers fresh billed USD totals', posix, async (t) => {
+  const config = await setup(t, 'agy');
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
+    providers: {agy: {modelOverrides: {['large ' + hostname()]: {
+      cost: {input: 2, output: 5, cacheRead: 0.5, cacheWrite: 3},
+    }}}},
+  }));
+  config.env.FIXTURE_OPEN_COST = JSON.stringify({currency: 'USD', amount: 4});
+  const usd = (amount) => ({currency: 'USD', amount});
+  const estimate = (40 * 2 + 10 * 5 + 40 * 0.5 + 20 * 3) / 1_000_000;
+  const cases = [
+    [usd(4.5), 0.5], [usd(4.5), 0], [undefined], [usd(6)], [usd(2)],
+    [usd(2.25), 0.25], [{currency: 'credits', amount: 300}], [usd(3)], [usd(3.5), 0.5],
+  ];
+  let step = 0;
+  const prompt = () => ({
+    type: 'prompt', message: 'Account for ' + JSON.stringify({cost: cases[step][0], warning: step === cases.length - 1}),
+  });
+  await rpc(config, prompt(), (frame, send) => {
+    if (frame.type !== 'agent_end') return;
+    const reply = frame.messages.at(-1);
+    assert.equal(reply.stopReason, step === cases.length - 1 ? 'error' : 'stop', reply.errorMessage);
+    const {cost} = reply.usage;
+    assert.equal(reply.usage.totalTokens, 110);
+    const microdollars = [cost.input, cost.output, cost.cacheRead, cost.cacheWrite].map((v) => Math.round(v * 1e6));
+    assert.deepEqual(microdollars, [80, 50, 20, 60]);
+    const billed = cases[step][1];
+    assert.equal(cost.totalFromProvider, billed !== undefined);
+    assert.ok(Math.abs(cost.total - (billed ?? estimate)) < 1e-12);
+    if (++step === cases.length) return true;
+    send(prompt());
+  });
+});
+
+test('a fork charges only the increase over its reported opening balance', posix, async (t) => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'session.jsonl');
+  config.env.FIXTURE_SESSION_LOG = path.join(config.root, 'sessions.log');
+  config.env.FIXTURE_FORK_AVAILABLE = '1';
+  const prompt = 'Account for {"cost":{"currency":"USD","amount":5}}';
+  assert.equal((await runPrompt(config, prompt)).at(-1).usage.cost.total, 5);
+  const copy = path.join(config.root, 'second-fork.jsonl');
+  await writeFile(copy, await readFile(config.sessionFile));
+  assert.equal((await runPrompt(config, prompt)).at(-1).usage.cost.totalFromProvider, false);
+  config.env.FIXTURE_OPEN_COST = '{"currency":"USD","amount":4}';
+  config.sessionFile = copy;
+  assert.equal((await runPrompt(config, prompt)).at(-1).usage.cost.total, 1);
+  assert.equal(await readFile(config.env.FIXTURE_SESSION_LOG, 'utf8'), 'new\nfork\nfork\n');
 });
 
 test('a text-only remote model receives a placeholder for a live tool image', posix, async (t) => {
