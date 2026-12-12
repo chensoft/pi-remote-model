@@ -39,11 +39,19 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
   return {
     next,
     ready,
-    prompt(model = 'large') {
-      send({ type: 'prompt', model, prompt: [{ type: 'text', text: 'Which model?' }] });
+    prompt(model = 'large', mode) {
+      send({ type: 'prompt', model, mode, prompt: [{ type: 'text', text: 'Which model?' }] });
     },
   };
 }
+
+test('a mode change that withdraws the selected model stops generation', async (t) => {
+  const peer = await openPeer(t, 'mode-removes-model');
+  peer.prompt('large', 'plan');
+  const error = await peer.next();
+  assert.equal(error.type, 'error');
+  assert.match(error.message, /Requested model "large".*no selected model/);
+});
 
 for (const scenario of ['early-usage', 'delayed-usage']) {
   test('initial discovery assigns the reported window only to the active model: ' + scenario, async (t) => {

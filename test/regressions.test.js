@@ -67,6 +67,7 @@ async function rpc(setup, initial, handle) {
       ...(setup.tools ? ['--tools', setup.tools] : []),
       ...(setup.thinking ? ['--thinking', setup.thinking] : []),
       ...(setup.provider ? ['--provider', setup.provider] : []),
+      ...(setup.models ? ['--models', setup.models] : []),
       ...(setup.model === null ? [] : ['--model', setup.model ?? setup.driver + '/large ' + hostname()]),
       '--mode',
       'rpc',
@@ -213,6 +214,783 @@ test('legacy peer names preserve other extensions’ providers and exact model s
   await assert.rejects(rpc({ ...config, extension: gateway, model: 'fixture-local/large' },
     { type: 'get_state' }, frame => frame.command === 'get_state' ? frame.data.model : undefined),
     /ambiguous across providers/i);
+});
+
+function localProvider(provider, id, stream = '') {
+  return `pi.registerProvider(${JSON.stringify(provider)}, {
+    baseUrl: 'http://fixture.invalid', api: 'local', apiKey: 'test',
+    ${stream}
+    models: [${JSON.stringify({
+      id, name: 'Existing', reasoning: false, input: ['text'], contextWindow: 65536, maxTokens: 8192,
+      cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
+    })}],
+  });`;
+}
+
+const stateOf = config => rpc(config, {type: 'get_state'}, frame =>
+  frame.command === 'get_state' ? frame.data : undefined);
+
+test('retired driver names still select the requested SSH model after restarts', posix, async t => {
+  const config = await setup(t);
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [{id: 'small', name: 'Small'}, ...peer.models]});
+  config.extension = path.join(config.root, 'existing.mjs');
+  await writeFile(config.extension, `export default pi => { ${localProvider('acp', 'reader')} }`);
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    JSON.stringify({defaultProvider: 'acp', defaultModel: 'large box'}));
+  for (const flags of [{model: 'acp/large box'}, {model: 'acp/large box'},
+      {provider: 'acp', model: 'large box'}, {model: null}]) {
+    const {model} = await stateOf({...config, ...flags});
+    assert.deepEqual([model.provider, model.id], ['acp-remote', 'large box']);
+  }
+});
+
+test('a resumed SSH session keeps its transport after an exact provider collision', posix, async t => {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  config.sessionFile = path.join(config.root, 'saved.jsonl');
+  const thinking = {current: 'high', options: ['low', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [{...peer.models[0], thinking}]});
+  const [first] = await runPrompt({...config, model: 'acp/large box:xhigh'}, 'Which effort?');
+  assert.equal(first.api, 'pi-remote-model-acp');
+  const entries = (await readFile(config.sessionFile, 'utf8')).trim().split('\n').map(JSON.parse);
+  const change = entries.find(e => e.type === 'model_change');
+  // Older versions recorded another selection of the same model during a catalog refresh.
+  entries.push({...change, id: '00000001', parentId: entries.at(-1).id});
+  const session = () => entries.map(e => JSON.stringify(e)).join('\n') + '\n';
+  await writeFile(config.sessionFile, session());
+  config.model = null;
+  const extension = path.join(config.root, 'existing.mjs');
+  await writeFile(extension, `export default pi => {
+    ${localProvider('acp', 'large box')}
+    ${localProvider('other', 'reader')}
+  }`);
+  const resume = {...config, extension};
+  const {model, thinkingLevel} = await stateOf(resume);
+  assert.deepEqual([model.api, thinkingLevel], ['pi-remote-model-acp-remote', 'xhigh']);
+  const [continued] = await runPrompt(config, 'Which effort?');
+  assert.equal(continued.api, model.api);
+  assert.equal(textOf([continued]), 'xhigh');
+  assert.equal((await stateOf({...resume, model: 'acp/large box'})).model.api, 'local');
+  entries.push({...change, id: '00000002', parentId: entries.at(-1).id, provider: 'other', modelId: 'reader'});
+  await writeFile(config.sessionFile, session());
+  assert.equal((await stateOf(resume)).model.provider, 'other');
+});
+
+test('a newly installed virtual model cannot take over a saved SSH conversation', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'ssh.jsonl');
+  const [first] = await runPrompt(config, 'Which model?');
+  assert.equal(first.api, 'pi-remote-model-acp');
+  config.extension = path.join(config.root, 'router.mjs');
+  await writeFile(config.extension, `export default pi => {
+    ${localProvider('other', 'reader')}
+    pi.registerVirtualModel({
+      provider: 'acp', id: ${JSON.stringify(first.model)}, name: 'Router',
+      route: (_, ctx) => ({model: ctx.modelRegistry.find('other', 'reader'), thinkingLevel: 'off'}),
+    });
+  };`);
+  const [resumed] = await runPrompt({...config, model: null}, 'Which model?');
+  assert.equal(resumed.api, 'pi-remote-model-acp-remote');
+  assert.equal(textOf([resumed]), 'Using model large');
+  assert.equal((await stateOf(config)).model.api, 'pi-virtual');
+});
+
+for (const source of ['CLI', 'settings']) {
+  test(`a missing virtual router selected through ${source} cannot fall through to its last SSH peer`, posix, async t => {
+    const config = await setup(t);
+    config.sessionFile = path.join(config.root, 'routed.jsonl');
+    config.extension = path.join(project, 'test', 'routing-extension.js');
+    config.env.FIXTURE_ROUTED = peer.hostname;
+    config.model = source === 'CLI' ? 'fixture-router/auto' : null;
+    if (!config.model) await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+      JSON.stringify({defaultProvider: 'fixture-router', defaultModel: 'auto'}));
+    const [first] = await runPrompt(config, 'Which model?');
+    assert.equal(first.api, 'pi-remote-model-acp');
+    config.model = null;
+    assert.equal((await stateOf({...config, extension: undefined})).model.id, 'choose-model');
+    assert.equal((await stateOf(config)).model.api, 'pi-virtual');
+  });
+}
+
+async function nativeSession(t) {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'native.jsonl');
+  config.extension = path.join(config.root, 'native.mjs');
+  const id = 'large ' + peer.hostname;
+  const native = localProvider('acp', id, `
+    streamSimple(model) {
+      const stream = createAssistantMessageEventStream();
+      const message = {role: 'assistant', api: model.api, provider: model.provider, model: model.id,
+        content: [{type: 'text', text: 'Local reply'}], stopReason: 'stop', timestamp: Date.now(),
+        usage: {input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: {...model.cost, total: 0}}};
+      stream.push({type: 'done', reason: 'stop', message});
+      stream.end();
+      return stream;
+    },`);
+  await writeFile(config.extension, `import {createAssistantMessageEventStream} from '@earendil-works/pi-ai';
+    export default pi => { ${native} }`);
+  const [first] = await runPrompt(config, 'Local request');
+  assert.equal(first.api, 'local');
+  config.model = null;
+  return config;
+}
+
+test('a missing native provider does not turn its saved conversation into an SSH session', posix, async t => {
+  const config = await nativeSession(t);
+  const id = 'large ' + peer.hostname;
+  const original = await readFile(config.extension);
+  await writeFile(config.extension, `export default pi => { ${localProvider('other', 'reader')} }`);
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    JSON.stringify({defaultProvider: 'other', defaultModel: 'reader'}));
+  assert.equal((await stateOf(config)).model.provider, 'other');
+  // With only SSH available, require an explicit selection before sending history.
+  delete config.extension;
+  await rpc(config, {type: 'prompt', message: 'Private follow-up'}, frame => {
+    assert.notEqual(frame.type, 'agent_start');
+    if (frame.method === 'notify' && frame.message.includes('saved provider')) return true;
+  });
+  // A rejected print-mode request is recorded in the session. Retrying it
+  // without selecting a model must still leave the conversation local.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = spawnSync('pi', ['-ne', '-e', project, '--session', config.sessionFile,
+      '--no-skills', '-p', 'Which model?'], {cwd: config.root, env: config.env, encoding: 'utf8'});
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /saved provider is unavailable/);
+    assert.doesNotMatch(result.stdout, /Using model/);
+  }
+  config.extension = path.join(config.root, 'returned.mjs');
+  await writeFile(config.extension, original);
+  const [returned] = await runPrompt(config, 'Resume locally');
+  assert.equal(returned.api, 'local');
+  delete config.extension;
+  const [explicit] = await runPrompt({...config, model: 'acp-remote/' + id}, 'Which model?');
+  assert.equal(explicit.api, 'pi-remote-model-acp-remote');
+  assert.equal(textOf([explicit]), 'Using model large');
+});
+
+for (const source of ['same ID', 'default']) {
+  test(`a virtual router with the ${source} cannot replace a missing native provider`, posix, async t => {
+    const config = await nativeSession(t);
+    const id = 'large ' + peer.hostname;
+    const [provider, model] = source === 'same ID' ? ['acp', id] : ['fixture-router', 'auto'];
+    config.extension = path.join(config.root, 'router.mjs');
+    await writeFile(config.extension, `export default pi => pi.registerVirtualModel({
+      provider: ${JSON.stringify(provider)}, id: ${JSON.stringify(model)}, name: 'Router',
+      route: (_, ctx) => ({model: ctx.modelRegistry.find('acp-remote', ${JSON.stringify(id)}), thinkingLevel: 'off'}),
+    });`);
+    if (source === 'default') await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+      JSON.stringify({defaultProvider: provider, defaultModel: model}));
+    assert.equal((await stateOf(config)).model.id, 'choose-model');
+    assert.equal((await stateOf({...config, model: provider + '/' + model})).model.api, 'pi-virtual');
+    assert.equal((await stateOf(config)).model.api, 'pi-virtual');
+  });
+}
+
+test('a missing native choice without a reply cannot fall back to SSH', posix, async t => {
+  const config = await nativeSession(t);
+  await writeFile(config.extension, `export default pi => { ${localProvider('other', 'reader')} }`);
+  assert.equal((await stateOf({...config, model: 'other/reader'})).model.provider, 'other');
+  delete config.extension;
+  const saved = await readFile(config.sessionFile, 'utf8');
+  assert.equal((await stateOf(config)).model.id, 'choose-model');
+  // Simulate a selection made before transport metadata was recorded.
+  await writeFile(config.sessionFile, saved.replaceAll('remote-model-selection', 'ignored-selection'));
+  assert.equal((await stateOf(config)).model.id, 'choose-model');
+});
+
+test('selecting the only real model after a catalog refresh allows an explicit SSH switch', posix, async t => {
+  const config = await nativeSession(t);
+  delete config.extension;
+  const {model} = await manage(config, refresh);
+  assert.equal(model.api, 'pi-virtual');
+  // A copied session can contain a placeholder from a different installation.
+  const saved = await readFile(config.sessionFile, 'utf8');
+  await writeFile(config.sessionFile, saved.replaceAll(model.provider, 'ssh-0123456789abcdef/unavailable'));
+  // Reopening the branch must still require selection after the refresh.
+  await rpc(config, {type: 'prompt', message: 'Private follow-up'}, (frame, send) => {
+    if (frame.method === 'notify' && frame.message.includes('saved provider')) {
+      send({type: 'set_model', provider: 'acp-remote', modelId: 'large ' + peer.hostname});
+    }
+    if (frame.command === 'set_model') send({type: 'prompt', message: 'Which model?'});
+    if (frame.type === 'agent_end') {
+      assert.equal(textOf([frame.messages.at(-1)]), 'Using model large');
+      return true;
+    }
+  });
+});
+
+for (const via of ['CLI', 'RPC']) {
+  test(`a same-ID native switch via ${via} survives restart before the next reply`, posix, async t => {
+    const config = await setup(t);
+    config.sessionFile = path.join(config.root, 'saved.jsonl');
+    const [first] = await runPrompt(config, 'Which model?');
+    config.model = null;
+    config.extension = path.join(config.root, 'native.mjs');
+    await writeFile(config.extension, `export default pi => { ${localProvider('acp', first.model)} }`);
+    const selected = via === 'CLI'
+      ? (await stateOf({...config, model: 'acp/' + first.model})).model
+      : await rpc(config, {type: 'set_model', provider: 'acp', modelId: first.model},
+          frame => frame.command === 'set_model' ? frame.data : undefined);
+    assert.equal(selected.api, 'local');
+    assert.equal((await stateOf(config)).model.api, 'local');
+    delete config.extension;
+    assert.equal((await stateOf(config)).model.id, 'choose-model');
+  });
+}
+
+test('two successive driver collisions preserve an SSH selection without an intervening reply', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'saved.jsonl');
+  const [first] = await runPrompt(config, 'Which model?');
+  config.model = null;
+  config.extension = path.join(config.root, 'native.mjs');
+  const native = localProvider('acp', first.model);
+  await writeFile(config.extension, `export default pi => { ${native} }`);
+  assert.equal((await stateOf(config)).model.provider, 'acp-remote');
+  await writeFile(config.extension, `export default pi => { ${native} ${localProvider('acp-remote', first.model)} }`);
+  const [resumed] = await runPrompt(config, 'Which model?');
+  assert.equal(resumed.api, 'pi-remote-model-acp-remote-2');
+  assert.equal(textOf([resumed]), 'Using model large');
+});
+
+test('a completed SSH reply restores by peer identity across installations', posix, async t => {
+  const first = await setup(t);
+  first.sessionFile = path.join(first.root, 'portable.jsonl');
+  const [sent] = await runPrompt(first, 'Which model?');
+  assert.equal(sent.stopReason, 'stop');
+  const second = await setup(t);
+  second.sessionFile = first.sessionFile;
+  second.model = null;
+  await rm(path.join(second.peers, profileKey(peer) + '.json'));
+  saveProfile(second.peers, {...peer, host: 'other-host'});
+  const selection = await stateOf(second);
+  assert.equal(selection.model.id, 'choose-model');
+  saveProfile(second.peers, peer);
+  const restored = await stateOf(second);
+  assert.equal(restored.model.baseUrl, 'ssh://peer');
+});
+
+test('reload keeps a CLI model override and a newer thinking choice on a resumed session', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'override.jsonl');
+  const thinking = {current: 'high', options: ['low', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, models: [{id: 'small', name: 'Small'}, {...peer.models[0], thinking}]});
+  config.model = 'acp/small ' + peer.hostname;
+  const [first] = await runPrompt(config, 'Which model?');
+  assert.equal(first.model, 'small ' + peer.hostname);
+  config.model = 'acp/large ' + peer.hostname;
+  config.thinking = 'low';
+  config.extension = path.join(config.root, 'reload.mjs');
+  await writeFile(config.extension, `export default pi => {
+    pi.registerCommand('reload-test', {handler: (_, ctx) => ctx.reload()});
+    pi.on('session_start', (event, ctx) => {
+      if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+    });
+  };`);
+  await rpc(config, {type: 'set_thinking_level', level: 'xhigh'}, (frame, send) => {
+    if (frame.command === 'set_thinking_level') send({type: 'prompt', message: '/reload-test'});
+    if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_state'});
+    if (frame.command === 'get_state') {
+      assert.equal(frame.data.model.id, 'large ' + peer.hostname);
+      assert.equal(frame.data.thinkingLevel, 'xhigh');
+      return true;
+    }
+  });
+});
+
+for (const remove of [false, true]) {
+  test('reload checks whether a virtual router ' + (remove ? 'disappeared' : 'registered again'), posix, async t => {
+    const config = await setup(t);
+    config.sessionFile = path.join(config.root, 'routed.jsonl');
+    config.model = 'fixture-router/auto';
+    config.env.FIXTURE_ROUTED = peer.hostname;
+    config.extension = path.join(config.root, 'router.mjs');
+    const router = await readFile(path.join(project, 'test', 'routing-extension.js'), 'utf8');
+    await writeFile(config.extension, router.replace('const remote =', `
+      pi.on('session_shutdown', () => pi.unregisterVirtualModel('fixture-router', 'auto'));
+      const remote =`));
+    config.policy = path.join(config.root, 'reload.mjs');
+    await writeFile(config.policy, `export default pi => {
+      pi.registerCommand('reload-test', {handler: (_, ctx) => ctx.reload()});
+      pi.on('resources_discover', (event, ctx) => {
+        if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+      });
+    };`);
+    await rpc(config, {type: 'prompt', message: 'Which model?'}, async (frame, send) => {
+      if (frame.type === 'agent_end') {
+        assert.equal(frame.messages.at(-1).api, 'pi-remote-model-acp');
+        if (remove) await writeFile(config.extension, 'export default pi => {}');
+        send({type: 'prompt', message: '/reload-test'});
+      }
+      if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_state'});
+      if (frame.command === 'get_state') {
+        assert.equal(frame.data.model.id, remove ? 'choose-model' : 'auto');
+        send({type: 'get_available_models'});
+      }
+      if (frame.command === 'get_available_models') {
+        assert.equal(frame.data.models.some(m => m.provider === 'fixture-router'), !remove);
+        return true;
+      }
+    });
+  });
+}
+
+test('reload after deleting the last peer ignores earlier SSH reloads', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'reload.jsonl');
+  await runPrompt(config, 'Which model?');
+  config.extension = path.join(config.root, 'reload.mjs');
+  await writeFile(config.extension, `export default pi => {
+    ${localProvider('other', 'reader')}
+    pi.registerCommand('reload-test', {handler: (_, ctx) => ctx.reload()});
+    pi.on('session_start', (event, ctx) => {
+      if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+    });
+  };`);
+  const reload = model => rpc({...config, model}, {type: 'prompt', message: '/reload-test'}, (frame, send) => {
+    if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_state'});
+    if (frame.command === 'get_state') return frame.data.model;
+  });
+  assert.equal((await reload(null)).api, 'pi-remote-model-acp');
+  await rm(path.join(config.peers, profileKey(peer) + '.json'));
+  assert.equal((await reload('other/reader')).api, 'local');
+});
+
+test('a longer provider prefix beats an SSH model containing a slash', posix, async t => {
+  const config = await setup(t);
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [{id: 'team/gpt', name: 'Team GPT'}]});
+  config.extension = path.join(config.root, 'native.mjs');
+  await writeFile(config.extension, `export default pi => { ${localProvider('acp/team', 'gpt box')} }`);
+  const {model} = await stateOf({...config, model: 'acp/team/gpt box'});
+  assert.deepEqual([model.provider, model.id], ['acp/team', 'gpt box']);
+});
+
+for (const phase of ['before_agent_start', 'turn_start', 'message_start', 'tool_result']) {
+  test('a provider registered during ' + phase + ' cannot take over a tool turn', posix, async t => {
+    const config = await setup(t);
+    await writeFile(path.join(config.root, 'marker.txt'), 'completed once');
+    config.extension = path.join(config.root, 'native.mjs');
+    await writeFile(config.extension, `export default pi => pi.on('${phase}', async ({message}, ctx) => {
+      if (message && message.role !== 'user') return;
+      ${localProvider('acp', 'large ' + peer.hostname)}
+      await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+    });`);
+    const replies = await runPrompt(config, 'Read marker.txt');
+    assert.deepEqual(replies.map(m => m.stopReason), ['toolUse', 'stop']);
+    assert.equal(replies[0].provider, phase === 'tool_result' ? 'acp' : 'acp-remote');
+    assert.equal(replies[1].api, 'pi-remote-model-acp-remote');
+    assert.match(textOf([replies[1]]), /^Local tool returned completed once/);
+  });
+}
+
+test('a provider change after the last user message cancels dispatch and preserves SSH on retry', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'saved.jsonl');
+  config.extension = path.join(config.root, 'late.mjs');
+  const marker = path.join(config.root, 'received');
+  const native = localProvider('acp', 'large ' + peer.hostname, `
+    streamSimple() {
+      writeFileSync(${JSON.stringify(marker)}, 'received');
+      throw new Error('Unexpected native request');
+    },`);
+  await writeFile(config.extension, `import {writeFileSync} from 'node:fs';
+    export default pi => pi.on('message_end', async ({message}, ctx) => {
+      if (message.role !== 'user') return;
+      ${native}
+      await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+    });`);
+  const [blocked] = await runPrompt(config, 'Private request');
+  assert.equal(blocked.stopReason, 'aborted', blocked.errorMessage);
+  await assert.rejects(access(marker), {code: 'ENOENT'});
+  const [retry] = await runPrompt({...config, model: null}, 'Which model?');
+  assert.equal(retry.api, 'pi-remote-model-acp-remote');
+  assert.equal(textOf([retry]), 'Using model large');
+});
+
+for (const phase of ['agent_end', 'agent_end before reload', 'reload', 'reload before binding', 'reload during binding']) {
+  test('a provider registered during ' + phase + ' cannot take over the next SSH request', posix, async t => {
+    const config = await setup(t);
+    config.sessionFile = path.join(config.root, 'saved.jsonl');
+    const order = phase.startsWith('reload ') ? 'policy' : 'extension';
+    config[order] = path.join(config.root, 'native.mjs');
+    const hook = phase.startsWith('reload') ? 'session_start' : 'agent_end';
+    const reload = hook === 'session_start';
+    if (reload) {
+      config.env.FIXTURE_FEATURES = '1';
+      config.thinking = 'low';
+      const thinking = {current: 'low', options: ['low', 'high'].map(value => ({value}))};
+      saveProfile(config.peers, {...peer, models: [{...peer.models[0], thinking}]});
+    }
+    await writeFile(config[order], `export default pi => {
+      pi.registerCommand('reload-test', {handler: (_, ctx) => ctx.reload()});
+      pi.on('session_start', (event, ctx) => {
+        if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+      });
+      pi.on('${hook}', async (event, ctx) => {
+        if (event.type === 'session_start' && event.reason !== 'reload') return;
+        ${localProvider('acp', 'large ' + peer.hostname).replace('"reasoning":false', '"reasoning":true')}
+        await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+        if (event.reason === 'reload') {
+          // Exercise a prompt before session_start, during initial binding,
+          // or during resources_discover, depending on extension order.
+          if (${phase === 'reload before binding'}) {
+            ctx.ui.notify('Registered', 'info');
+            await new Promise(resolve => setTimeout(resolve, 200));
+            return;
+          }
+          const registry = ctx.modelRegistry;
+          const refresh = registry.refresh.bind(registry);
+          registry.refresh = async options => {
+            registry.refresh = refresh;
+            ctx.ui.notify('Registered', 'info');
+            await new Promise(resolve => setTimeout(resolve, 200));
+            return refresh(options);
+          };
+          return;
+        }
+        ctx.ui.notify('Registered', 'info');
+      });
+    }`);
+    let turns = 0;
+    await rpc(config, {type: 'prompt', message: 'Which parameters?'}, (frame, send) => {
+      if (frame.method === 'notify' && frame.message === 'Registered' && turns < 2) {
+        if (reload) send({type: 'set_thinking_level', level: 'high'});
+        else send({type: 'prompt', message: phase === 'agent_end before reload' ? '/reload-test' : 'Which model?'});
+      }
+      if (frame.command === 'set_thinking_level') send({type: 'prompt', message: 'Which effort?'});
+      if (phase === 'agent_end before reload' && frame.method === 'notify' && frame.message === 'Reloaded')
+        send({type: 'prompt', message: 'Which model?'});
+      if (frame.type !== 'agent_end') return;
+      const reply = frame.messages.at(-1);
+      if (++turns === 1) {
+        assert.equal(reply.api, 'pi-remote-model-acp');
+        if (reload) send({type: 'prompt', message: '/reload-test'});
+        return;
+      }
+      assert.equal(reply.api, 'pi-remote-model-acp-remote', reply.errorMessage);
+      assert.equal(textOf([reply]), reload ? 'high' : 'Using model large');
+      return true;
+    });
+  });
+}
+
+test('an explicit same-ID RPC switch during reload wins over the previous SSH selection', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'saved.jsonl');
+  config.policy = path.join(config.root, 'first.mjs');
+  const id = 'large ' + peer.hostname;
+  await writeFile(config.policy, `export default pi => {
+    pi.registerCommand('reload-test', {handler: (_, ctx) => ctx.reload()});
+    pi.on('session_start', async (event, ctx) => {
+      if (event.reason !== 'reload') return;
+      ${localProvider('acp', id)}
+      await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+      ctx.ui.notify('Registered', 'info');
+      await new Promise(resolve => setTimeout(resolve, 200));
+    });
+    pi.on('resources_discover', (event, ctx) => {
+      if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+    });
+  };`);
+  let switched = false;
+  await rpc(config, {type: 'prompt', message: 'Which model?'}, (frame, send) => {
+    if (frame.type === 'agent_end') send({type: 'prompt', message: '/reload-test'});
+    if (frame.method === 'notify' && frame.message === 'Registered')
+      send({type: 'set_model', provider: 'acp', modelId: id});
+    if (frame.command === 'set_model') switched = frame.data.api === 'local';
+    if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_state'});
+    if (frame.command === 'get_state') {
+      assert.ok(switched);
+      assert.equal(frame.data.model.api, 'local');
+      return true;
+    }
+  });
+  assert.equal((await stateOf({...config, model: null})).model.id, 'choose-model');
+});
+
+test('withdrawing an SSH model never hands a branch to an implicit fallback', posix, async t => {
+  const config = await nativeSession(t);
+  const local = config.extension;
+  delete config.extension;
+  saveProfile(config.peers, {...peer, models: [{id: 'small', name: 'Small'}]});
+  const blocked = c => rpc(c, {type: 'prompt', message: 'Private follow-up'}, frame => {
+    assert.notEqual(frame.type, 'agent_start');
+    if (frame.method === 'notify' && frame.message.includes('saved provider')) return true;
+  });
+  await blocked(config);
+
+  // Start a fresh installation where SSH originally owned the same name.
+  const ssh = await setup(t);
+  ssh.sessionFile = path.join(ssh.root, 'ssh.jsonl');
+  const [first] = await runPrompt(ssh, 'Which model?');
+  assert.equal(first.api, 'pi-remote-model-acp');
+  ssh.model = null;
+  ssh.extension = local;
+  saveProfile(ssh.peers, {...peer, models: [{id: 'small', name: 'Small'}]});
+  await blocked(ssh);
+  saveProfile(ssh.peers, peer);
+  const [resumed] = await runPrompt(ssh, 'Which model?');
+  assert.equal(resumed.api, 'pi-remote-model-acp-remote');
+});
+
+for (const conflict of ['reader', 'large ' + peer.hostname]) {
+  test('an automatic startup registration cannot replace an SSH session with ' + conflict, posix, async t => {
+    const config = await setup(t);
+    config.sessionFile = path.join(config.root, 'saved.jsonl');
+    const [first] = await runPrompt(config, 'Which model?');
+    assert.equal(first.api, 'pi-remote-model-acp');
+    config.extension = path.join(config.root, 'late.mjs');
+    await writeFile(config.extension, `export default pi => pi.on('session_start', () => {
+      ${localProvider('acp', conflict)}
+    });`);
+    const [reply] = await runPrompt({...config, model: null}, 'Which model?');
+    assert.equal(reply.api, 'pi-remote-model-acp-remote');
+    assert.equal(textOf([reply]), 'Using model large');
+  });
+}
+
+test('a new models.json provider cannot free a saved connection name for another peer', posix, async t => {
+  const config = await setup(t);
+  config.sessionFile = path.join(config.root, 'box.jsonl');
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [{id: 'small', name: 'Small'}, ...peer.models]});
+  const [first] = await runPrompt({...config, model: 'acp/large box'}, 'Which model?');
+  assert.equal(first.model, 'large box');
+  const models = path.join(config.env.PI_CODING_AGENT_DIR, 'models.json');
+  await writeFile(models, JSON.stringify({providers: {box: {
+    baseUrl: 'http://fixture.invalid', api: 'openai-completions', apiKey: 'test',
+    models: [{id: 'reader', name: 'Reader'}],
+  }}}));
+  config.model = null;
+  const {model} = await stateOf(config);
+  assert.deepEqual([model.id, model.baseUrl], ['large box', 'ssh://peer']);
+  await rm(models);
+  saveProfile(config.peers, {...peer, host: 'other-peer', hostname: 'box'});
+  const resumed = await stateOf(config);
+  assert.equal(resumed.model.baseUrl, 'ssh://peer');
+});
+
+async function cycleRenamedDriver(t, competingId) {
+  const config = await setup(t);
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [{id: 'small', name: 'Small'}, ...peer.models]});
+  config.model = 'acp/small box';
+  config.models = 'acp/* box';
+  config.extension = path.join(config.root, 'existing.mjs');
+  await writeFile(config.extension, `export default pi => { ${localProvider('acp', competingId)} }`);
+  await rpc(config, {type: 'cycle_model'}, (frame, send) => {
+    if (frame.command === 'cycle_model') {
+      assert.equal(frame.data?.model.provider, 'acp-remote');
+      assert.equal(frame.data.model.id, 'large box');
+      send({type: 'prompt', message: 'Which model?'});
+    } else if (frame.type === 'agent_end') {
+      assert.equal(textOf([frame.messages.at(-1)]), 'Using model large');
+      return true;
+    }
+  });
+}
+
+for (const id of ['reader', 'large box']) {
+  test('scoped SSH models cycle on the live driver after a collision with acp/' + id,
+    posix, t => cycleRenamedDriver(t, id));
+}
+
+test('removing SSH peers leaves a later replacement provider and its active model intact', posix, async t => {
+  const config = await setup(t);
+  saveProfile(config.peers, {...peer, host: 'other', hostname: 'another'});
+  config.extension = path.join(config.root, 'late.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('session_start', async (_, ctx) => {
+    ${localProvider('acp', 'large another')}
+    await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+    await pi.setModel(ctx.modelRegistry.find('acp', 'large another'));
+  });`);
+  const {model, catalog} = await manage(config, frame => frame.title === 'Remote models'
+    ? frame.options.find(s => s.includes(' · peer · ')) : 'Remove connection');
+  assert.equal(model.api, 'local');
+  assert.ok(catalog.some(m => m.provider === 'acp' && m.api === 'local'));
+  assert.ok(catalog.some(m => m.provider === 'acp-remote' && m.id === 'large another'));
+});
+
+test('removing the last SSH peer does not unregister a later replacement provider', posix, async t => {
+  const config = await setup(t);
+  config.extension = path.join(config.root, 'late.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('session_start', async (_, ctx) => {
+    ${localProvider('acp', 'reader')}
+    await ctx.modelRegistry.refresh({providers: ['acp'], allowNetwork: false});
+    await pi.setModel(ctx.modelRegistry.find('acp', 'reader'));
+  });`);
+  const {catalog} = await manage(config, frame => frame.title === 'Remote models'
+    ? frame.options[1] : 'Remove connection');
+  assert.deepEqual(profilesIn(config.peers), []);
+  assert.ok(catalog.some(m => m.provider === 'acp' && m.api === 'local'));
+});
+
+test('scoped models use overrides in listings and cycling and retain explicit effort', posix, async t => {
+  const config = await setup(t);
+  const thinking = {current: 'high', options: ['low', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [
+    {id: 'small', name: 'Small'}, {...peer.models[0], thinking},
+  ]});
+  const overrides = {contextWindow: 65000, maxTokens: 4020, samplingParams: {temperature: 1},
+    cost: {input: 2, output: 5, cacheRead: 1, cacheWrite: 1}};
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
+    providers: {acp: {modelOverrides: {'large box': overrides}}},
+  }));
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    JSON.stringify({defaultThinkingLevel: 'low'}));
+  const {thinkingLevel} = await stateOf({...config, model: null, models: 'acp/large box:xhigh'});
+  assert.equal(thinkingLevel, 'xhigh');
+  const model = await rpc({...config, model: 'acp/small box', models: 'acp/* box'},
+    {type: 'cycle_model'}, frame => frame.command === 'cycle_model' ? frame.data.model : undefined);
+  assert.equal(model.id, 'large box');
+  for (const [key, value] of Object.entries(overrides)) assert.deepEqual(model[key], value, key);
+  const listing = execFileSync('pi', ['-ne', '-e', project, '--list-models'],
+    {cwd: config.root, env: config.env, encoding: 'utf8'});
+  assert.match(listing, /^acp\s+large box\s+65K\s+4\.0K/m);
+});
+
+for (const order of ['policy', 'extension']) {
+  test('native exact IDs beat fuzzy SSH matches across provider case variants with ' + order, posix, async t => {
+    const config = await setup(t);
+    config[order] = path.join(config.root, 'native.mjs');
+    await writeFile(config[order], `export default pi => { ${localProvider('ACP', 'large')} }`);
+    for (const flags of [{model: 'ACP/large'}, {provider: 'ACP', model: 'large'}]) {
+      const {model} = await stateOf({...config, ...flags});
+      assert.deepEqual([model.provider, model.id, model.api], ['ACP', 'large', 'local']);
+    }
+  });
+
+  test('an existing driver provider keeps its exact model when loaded ' +
+    (order === 'policy' ? 'first' : 'last'), posix, async (t) => {
+    const config = await setup(t);
+    const id = 'large ' + peer.hostname;
+    config[order] = path.join(config.root, 'existing.mjs');
+    await writeFile(config[order], `export default pi => { ${localProvider('acp', id)} }`);
+    await rpc(config, {type: 'get_state'}, (frame, send) => {
+      if (frame.command === 'get_state') {
+        assert.equal(frame.data.model.api, 'local');
+        send({type: 'get_available_models'});
+      } else if (frame.command === 'get_available_models') {
+        const matches = frame.data.models.filter(model => model.id === id);
+        assert.deepEqual(matches.map(model => model.provider).sort(), ['acp', 'acp-remote']);
+        return true;
+      }
+    });
+    config.model = 'acp-remote/' + id;
+    const [reply] = await runPrompt(config, 'Which model?');
+    assert.equal(reply.provider, 'acp-remote');
+    assert.equal(textOf([reply]), 'Using model large');
+  });
+
+  test('case variants and lookup provider names survive startup with ' + order, posix, async t => {
+    const config = await setup(t);
+    const alias = 'remote-' + profileKey(peer);
+    const names = ['pi-remote-model/ssh', alias, alias + '/' + peer.hostname];
+    const id = 'large ' + peer.hostname;
+    config[order] = path.join(config.root, 'existing.mjs');
+    await writeFile(config[order], `export default pi => {
+      ${localProvider('ACP', id)}
+      ${names.map(name => localProvider(name, 'reader')).join('\n')}
+    }`);
+    const {model} = await stateOf({...config, model: 'ACP/' + id});
+    assert.deepEqual([model.provider, model.api], ['ACP', 'local']);
+    const explicit = await stateOf({...config, provider: 'acp', model: id});
+    assert.equal(explicit.model.api, 'local');
+    await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+      JSON.stringify({defaultProvider: 'acp', defaultModel: id}));
+    assert.equal((await stateOf({...config, model: null})).model.api, 'local');
+    const catalog = await rpc({...config, model: 'large'}, {type: 'get_available_models'},
+      frame => frame.command === 'get_available_models' ? frame.data.models : undefined);
+    for (const provider of names) assert.ok(catalog.some(m => m.provider === provider && m.id === 'reader'), provider);
+    assert.ok(catalog.some(m => m.provider === 'acp-remote' && m.id === id));
+  });
+}
+
+test('ambiguous model diagnostics give stable references that select each peer', posix, async (t) => {
+  const config = await setup(t);
+  const other = { ...peer, host: 'other-peer', hostname: 'other' };
+  saveProfile(config.peers, other);
+  const references = [peer, other].map(p => 'remote-' + profileKey(p) + '/' + p.hostname + '/large');
+  const suggestions = [];
+  const state = model => rpc({ ...config, model }, {type: 'get_state'},
+    frame => frame.command === 'get_state' ? frame.data.model : undefined);
+  await assert.rejects(state('large'), error => {
+    assert.match(error.message, /ambiguous across providers/i);
+    assert.doesNotMatch(error.message, /pi-remote-model-lookup-/);
+    for (const reference of references) {
+      const suggestion = error.message.split(/[\s,]+/).map(word => word.replace(/\.$/, ''))
+        .find(word => word.endsWith(reference));
+      assert.ok(suggestion, error.message);
+      suggestions.push(suggestion);
+    }
+    return true;
+  });
+  for (const [i, reference] of references.entries()) {
+    for (const choice of new Set([reference, suggestions[i]])) {
+      const selected = await state(choice);
+      assert.equal(selected.baseUrl, 'ssh://' + [peer, other][i].host);
+    }
+  }
+});
+
+test('legacy CLI names and saved defaults respect thinking preferences', posix, async (t) => {
+  const config = await setup(t);
+  const thinking = {current: 'high', options: ['low', 'medium', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, models: [{...peer.models[0], thinking}]});
+  const settings = path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json');
+  const canonical = 'acp/large ' + peer.hostname;
+  const legacy = peer.hostname + '/large';
+  const level = (model, thinking) => rpc({...config, model, thinking}, {type: 'get_state'},
+    frame => frame.command === 'get_state' ? frame.data.thinkingLevel : undefined);
+  await writeFile(settings, JSON.stringify({modelThinkingLevels: {[canonical]: 'low'}}));
+  for (const model of [canonical, legacy, 'large']) assert.equal(await level(model), 'low', model);
+  assert.equal(await level(legacy + ':xhigh'), 'xhigh');
+  assert.equal(await level(legacy + ':xhigh', 'medium'), 'medium');
+  await writeFile(settings, JSON.stringify({
+    defaultProvider: peer.hostname, defaultModel: 'large', modelThinkingLevels: {[legacy]: 'low'},
+  }));
+  assert.equal(await level(null), 'low');
+  assert.equal(await level(legacy), 'low');
+});
+
+test('a resumed driver model and its thinking level take priority over a different default', posix, async (t) => {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  config.sessionFile = path.join(config.root, 'resume.jsonl');
+  const thinking = {current: 'high', options: ['low', 'medium', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, models: [
+    {id: 'small', name: 'Small'}, {...peer.models[0], thinking},
+  ]});
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.stringify({
+    defaultProvider: 'acp', defaultModel: 'small ' + peer.hostname,
+    modelThinkingLevels: {['acp/large ' + peer.hostname]: 'low'},
+  }));
+  for (const options of [{thinking: 'xhigh'}, {model: null}, {model: 'large'}]) {
+    const [reply] = await runPrompt({...config, ...options}, 'Which effort?');
+    assert.equal(reply.model, 'large ' + peer.hostname);
+    assert.equal(textOf([reply]), 'xhigh', reply.errorMessage);
+  }
+});
+
+test('reload keeps the current driver name and one provider registration', posix, async (t) => {
+  const config = await setup(t);
+  config.extension = path.join(config.root, 'reload.mjs');
+  await writeFile(config.extension, `export default pi => {
+    pi.registerCommand('reload-fixture', {handler: async (_, ctx) => ctx.reload()});
+    pi.on('session_start', (event, ctx) => {
+      if (event.reason === 'reload') ctx.ui.notify('Reloaded', 'info');
+    });
+  };`);
+  await rpc(config, {type: 'prompt', message: '/reload-fixture'}, (frame, send) => {
+    if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_available_models'});
+    if (frame.command === 'get_available_models') {
+      const matches = frame.data.models.filter(model => model.id === 'large ' + peer.hostname);
+      assert.deepEqual(matches.map(model => model.provider), ['acp']);
+      send({type: 'prompt', message: 'Which model?'});
+    }
+    if (frame.type === 'agent_end') {
+      assert.equal(textOf([frame.messages.at(-1)]), 'Using model large');
+      return true;
+    }
+  });
 });
 
 test('saved legacy models migrate on resume and as a configured default', posix, async (t) => {
@@ -1132,6 +1910,190 @@ async function manage(config, select, prompt) {
 }
 const refresh = (frame) => (frame.title === 'Remote models' ? frame.options[1] : frame.options[0]);
 
+async function changingEffort(t, overrides) {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  config.env.FIXTURE_PROMPT_LOG = path.join(config.root, 'prompts.jsonl');
+  config.thinking = 'high';
+  const thinking = {current: 'high', options: ['low', 'high'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, models: [{...peer.models[0], thinking}]});
+  await writeFile(path.join(config.root, 'marker.txt'), 'completed once');
+  config.extension = path.join(config.root, 'lower.mjs');
+  await writeFile(config.extension, `export default pi => pi.on('tool_call', () => {
+    pi.setThinkingLevel('low');
+  });`);
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
+    providers: {acp: {modelOverrides: {['large ' + peer.hostname]: overrides}}},
+  }));
+  return config;
+}
+
+test('removing sampling overrides during a tool call restores agent defaults', posix, async t => {
+  const config = await changingEffort(t, {
+    samplingParamsByThinkingLevel: {high: {temperature: 1, max_output_tokens: 4096}},
+  });
+  let executions = 0, turns = 0;
+  await rpc(config, {type: 'prompt', message: 'Read marker.txt'}, (frame, send) => {
+    if (frame.type === 'tool_execution_start') executions++;
+    if (frame.type !== 'agent_end') return;
+    const reply = frame.messages.at(-1);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.equal(reply.providerThinkingLevel, 'low');
+    assert.equal(executions, 1);
+    if (++turns === 1) {
+      assert.match(textOf([reply]), /completed once/);
+      send({type: 'prompt', message: 'Which parameters?'});
+    } else {
+      const params = Object.fromEntries(JSON.parse(textOf([reply])));
+      assert.equal(params.temperature, '0.5');
+      assert.equal(params.max_output_tokens, '2048');
+      return true;
+    }
+  });
+});
+
+test('ignored parameters do not replay a tool and unchanged overrides survive a new effort', posix, async t => {
+  const config = await changingEffort(t, {
+    samplingParams: {temperature: 1}, samplingParamsByThinkingLevel: {high: {nonexistent_param: 1}},
+  });
+  config.env.FIXTURE_RESET_TEMPERATURE = '1';
+  let calls = 0;
+  const results = await runPrompt(config, 'Read marker.txt', frame => {
+    if (frame.type === 'tool_execution_start') calls++;
+  });
+  assert.equal(results.at(-1).stopReason, 'stop', results.at(-1).errorMessage);
+  assert.equal(calls, 1);
+  assert.equal((await recordedPrompts(config)).length, 1);
+});
+
+test('prompt hook sampling overrides survive a local tool continuation', posix, async t => {
+  const config = await changingEffort(t, {});
+  config.env.FIXTURE_RESET_TEMPERATURE = '1';
+  await writeFile(config.extension, `export default pi => {
+    pi.on('before_provider_request', ({payload}) => {
+      if (payload.type === 'prompt') {
+        payload.parameters.temperature = 1;
+        payload.thinking = 'low';
+      }
+    });
+  }`);
+  const results = await runPrompt(config, 'Read marker.txt');
+  assert.equal(results.at(-1).stopReason, 'stop', results.at(-1).errorMessage);
+  assert.deepEqual(results.map(reply => reply.providerThinkingLevel), ['low', 'low']);
+  assert.match(textOf(results), /completed once/);
+});
+
+test('unsolicited mode drift stops the prompt before local tools run', posix, async t => {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  config.env.FIXTURE_MODE_DRIFT = '1';
+  const mode = {current: 'default', options: ['default', 'plan'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, models: [{...peer.models[0], mode}]});
+  await rpc(config, {type: 'prompt', message: '/remote-mode plan'}, (frame, send) => {
+    if (frame.method === 'notify') send({type: 'prompt', message: 'Write the marker'});
+    assert.notEqual(frame.type, 'tool_execution_start');
+    if (frame.type === 'agent_end') {
+      assert.match(frame.messages.at(-1).errorMessage, /changed the requested mode/);
+      return true;
+    }
+  });
+  await assert.rejects(access(path.join(config.root, 'generated.txt')), {code: 'ENOENT'});
+});
+
+test('an effort change cannot silently reset an explicit mode during a tool call', posix, async t => {
+  const config = await changingEffort(t, {});
+  config.env.FIXTURE_RESET_MODE = '1';
+  const mode = {current: 'default', options: ['default', 'plan'].map(value => ({value}))};
+  const [p] = profilesIn(config.peers);
+  saveProfile(config.peers, {...p, models: p.models.map(m => ({...m, mode}))});
+  await rpc(config, {type: 'prompt', message: '/remote-mode plan'}, (frame, send) => {
+    if (frame.method === 'notify') send({type: 'prompt', message: 'Read marker.txt'});
+    if (frame.type === 'agent_end') {
+      const reply = frame.messages.at(-1);
+      assert.equal(reply.stopReason, 'error');
+      assert.match(reply.errorMessage, /changed the requested mode/);
+      return true;
+    }
+  });
+});
+
+test('a withdrawn request drains its completion when an effort change removes an override', posix, async t => {
+  const config = await changingEffort(t, {samplingParamsByThinkingLevel: {high: {temperature: 1}}});
+  await installWritePolicy(config);
+  const results = await runPrompt(config, 'Cancel write', async (frame, send) => {
+    if (frame.method !== 'confirm') return;
+    await withdrawWrite(config);
+    send({type: 'extension_ui_response', id: frame.id, confirmed: true});
+  });
+  assert.equal(results.at(-1).stopReason, 'stop', results.at(-1).errorMessage);
+  assert.match(textOf(results), /Cancellation completed/);
+  assert.equal((await recordedPrompts(config)).length, 1);
+});
+
+test('a newer opening configuration supersedes an earlier usage size', posix, async t => {
+  for (const phase of ['notify', 'response']) {
+    const config = await setup(t);
+    config.env.FIXTURE_FEATURES = '1';
+    config.env.FIXTURE_OPEN_SIZE_CHANGE = phase;
+    config.model = 'acp/small ' + peer.hostname;
+    saveProfile(config.peers, {...peer, models: [{id: 'small', name: 'Small'}]});
+    const [reply] = await runPrompt(config, 'Which model?');
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.equal(profilesIn(config.peers)[0].models[0].contextWindow, 65536, phase);
+  }
+});
+
+test('cycling a scoped model keeps its observed window and renamed thinking preference', posix, async t => {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  const thinking = {current: 'high', options: ['low', 'high', 'xhigh'].map(value => ({value}))};
+  saveProfile(config.peers, {...peer, hostname: 'box', models: [
+    {...peer.models[0], thinking}, {id: 'small', name: 'Small'},
+  ]});
+  config.extension = path.join(config.root, 'native.mjs');
+  await writeFile(config.extension, `export default pi => { ${localProvider('acp', 'reader')} }`);
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    JSON.stringify({defaultThinkingLevel: 'low'}));
+  config.model = null;
+  config.models = 'acp/large box:xhigh,acp/small box';
+  let cycles = 0;
+  await rpc(config, {type: 'get_state'}, (frame, send) => {
+    if (frame.command === 'get_state') {
+      assert.equal(frame.data.model.provider, 'acp-remote');
+      assert.equal(frame.data.thinkingLevel, 'xhigh');
+      send({type: 'prompt', message: 'Which parameters?'});
+    } else if (frame.type === 'agent_end') {
+      assert.equal(frame.messages.at(-1).stopReason, 'stop', frame.messages.at(-1).errorMessage);
+      send({type: 'cycle_model'});
+    } else if (frame.command === 'cycle_model') {
+      if (++cycles === 1) send({type: 'cycle_model'});
+      else {
+        assert.equal(frame.data.model.id, 'large box');
+        assert.equal(frame.data.model.contextWindow, 32768);
+        assert.equal(frame.data.thinkingLevel, 'xhigh');
+        return true;
+      }
+    }
+  });
+});
+
+test('a confirmed context size supersedes earlier usage until a new report arrives', posix, async t => {
+  const config = await setup(t);
+  config.env.FIXTURE_FEATURES = '1';
+  config.env.FIXTURE_OPEN_COST = JSON.stringify({currency: 'USD', amount: 0});
+  saveProfile(config.peers, {...peer, models: [{id: 'small', name: 'Small'}]});
+  const id = 'small ' + peer.hostname;
+  config.model = 'acp/' + id;
+  await writeFile(path.join(config.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
+    providers: {acp: {modelOverrides: {[id]: {samplingParams: {context_size: 65536}}}}},
+  }));
+  for (const [prompt, expected] of [['Which model?', 65536], ['Which parameters?', 32768]]) {
+    const [reply] = await runPrompt(config, prompt);
+    assert.equal(reply.stopReason, 'stop', reply.errorMessage);
+    assert.equal(profilesIn(config.peers)[0].models[0].contextWindow, expected);
+  }
+});
+
 test('Pi caches the context window first reported during a prompt', posix, async (t) => {
   const config = await setup(t);
   const [reply] = await runPrompt(config, 'Which parameters?');
@@ -1437,6 +2399,29 @@ test('cancelling replacement of a withdrawn active model preserves the old catal
   assert.equal(model.id, 'large ' + hostname());
   assert.deepEqual(profilesIn(config.peers), [peer]);
   assert.ok(catalog.some((m) => m.provider === model.provider && m.id === model.id));
+});
+
+test('removal closes the idle SSH connection while Pi stays open', posix, async (t) => {
+  const config = await setup(t);
+  saveProfile(config.peers, { ...peer, host: 'another-peer', hostname: 'alternate' });
+  await writeFile(path.join(config.root, 'bin', 'ssh'),
+    '#!/bin/sh\necho $$ > ssh.pid\nfor arg do command=$arg; done\nexec sh -c "$command"\n');
+  await rpc(config, {type: 'prompt', message: 'Which model?'}, async (frame, send) => {
+    if (frame.type === 'agent_end') {
+      assert.equal(frame.messages.at(-1).stopReason, 'stop');
+      send({type: 'prompt', message: '/remote-model'});
+    } else if (frame.method === 'select') {
+      const value = frame.title === 'Remote models' ? frame.options.find(s => s.includes(' · peer · '))
+        : frame.title.startsWith('Switch models') ? 'acp/large alternate' : 'Remove connection';
+      send({type: 'extension_ui_response', id: frame.id, value});
+    } else if (frame.method === 'confirm') {
+      send({type: 'extension_ui_response', id: frame.id, confirmed: true});
+    } else if (frame.method === 'notify') {
+      assert.match(frame.message, /^Connection removed/);
+      await assertProcessStopped(path.join(config.root, 'ssh.pid'));
+      return true;
+    }
+  });
 });
 
 test('removing the selected connection switches Pi before its next prompt', posix, async (t) => {

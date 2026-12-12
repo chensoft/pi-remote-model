@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { sshAliases } from './lib/ssh-aliases.js';
@@ -109,10 +109,14 @@ export default async function remoteModel(pi) {
   // CLI model selection runs before session_start supplies the live model registry.
   const startupRegistry = saved.length ? await ModelRuntime.create({ refreshOnCreate: false }) : undefined;
   const drivers = new Map();
+  const published = new Map();
   const aliases = new Map();
-  let sessionManager;
+  let sessionManager, liveRegistry;
+  const missingProvider = 'The saved provider is unavailable. Choose a model in /model or pass --model before continuing.';
   const modeEntry = 'remote-model-mode';
   const checkpointEntry = 'remote-model-session';
+  const selectionEntry = 'remote-model-selection';
+  const reloadEntry = 'remote-model-reload';
   function selectedMode(profile, modelId) {
     const key = profileKey(profile);
     const saved = sessionManager?.getBranch().findLast((entry) =>
@@ -133,18 +137,20 @@ export default async function remoteModel(pi) {
       );
     return names.get(key);
   }
-  function driverProvider(driver, registry) {
-    if (!drivers.has(driver)) {
-      const name = driverName(dir, driver, (id) => {
-        const provider = registry.getProvider(id);
-        if (!provider) return false;
-        // A models.json override alone creates an empty provider until this extension registers it.
-        return getBuiltinProviders().includes(id) || registry.getRegisteredProviderIds().includes(id) ||
-          (provider.getAllModels?.() ?? provider.getModels()).length > 0;
-      });
-      drivers.set(driver, name);
-    }
-    return drivers.get(driver);
+  function availableDriverName(driver, registry, previousNames) {
+    // Pi resolves provider names case-insensitively. An empty models.json override
+    // alone doesn't claim a provider, so count actual models and registrations.
+    const models = registry.getAll?.() ?? registry.getModels();
+    const reserved = new Set([
+      ...getBuiltinProviders(), ...registry.getRegisteredProviderIds(), ...models.map(m => m.provider),
+    ].map(id => id.toLowerCase()));
+    return driverName(dir, driver, id => reserved.has(id), previousNames);
+  }
+  function ownsProvider(id) {
+    return published.has(id) && liveRegistry.getRegisteredNativeProvider(id) === published.get(id);
+  }
+  function isRemote(model) {
+    return model && model.api === 'pi-remote-model-' + model.provider && ownsProvider(model.provider);
   }
   function makeProvider(provider, routes) {
     const api = 'pi-remote-model-' + provider;
@@ -199,15 +205,42 @@ export default async function remoteModel(pi) {
   }
   // Pi renders the model ID followed by [provider]. The connection suffix also
   // distinguishes identical catalog IDs on different SSH peers.
-  function publishDriver(driver) {
-    const provider = drivers.get(driver);
+  function driverRoutes(driver) {
     const routes = new Map();
     for (const [connection, profile] of registeredProfiles) {
       if (profile.driver !== driver) continue;
       for (const model of profile.models) routes.set(model.id + ' ' + connection, { profile, model });
     }
-    if (routes.size) pi.registerProvider(makeProvider(provider, routes));
-    else pi.unregisterProvider(provider);
+    return routes;
+  }
+  function publishDriver(driver) {
+    let provider = drivers.get(driver);
+    const previous = provider;
+    const routes = driverRoutes(driver);
+    if (provider && !ownsProvider(provider)) {
+      published.delete(provider);
+      drivers.delete(driver);
+      provider = undefined;
+    }
+    if (routes.size) {
+      provider ??= availableDriverName(driver, liveRegistry);
+      const registration = makeProvider(provider, routes);
+      pi.registerProvider(registration);
+      drivers.set(driver, provider);
+      startupDrivers.set(provider, driver);
+      published.set(provider, registration);
+      // Renaming a driver does not change the peer waiting for a tool result.
+      if (previous && previous !== provider) {
+        for (const entry of turns.pending.values()) {
+          if (entry.provider === previous) entry.provider = provider;
+        }
+      }
+    } else if (provider) {
+      pi.unregisterProvider(provider);
+      drivers.delete(driver);
+      published.delete(provider);
+    }
+    return provider;
   }
   function useRemoteDefault(model, ctx) {
     if (!model?.reasoning || cliThinking) return;
@@ -233,27 +266,32 @@ export default async function remoteModel(pi) {
   }
   async function updateActiveModel(model, ctx) {
     const previous = ctx.model;
-    const same = previous?.provider === model.provider && previous.id === model.id;
+    const same = previous?.provider === model.provider && previous.id === model.id && previous.api === model.api;
     const level = pi.getThinkingLevel();
-    if (!(await pi.setModel(model))) throw new Error('Could not select the updated remote model.');
+    // Registration already refreshed the active object. A redundant setModel
+    // writes a user-looking model_change even though Pi emits no model_select.
+    if (!same && !(await pi.setModel(model))) throw new Error('Could not select the updated remote model.');
     if (!same) return;
     if (previous.reasoning) pi.setThinkingLevel(level);
     else useRemoteDefault(model, ctx);
   }
   function register(profile, connection) {
     registeredProfiles.set(connection, profile);
-    publishDriver(profile.driver);
+    return publishDriver(profile.driver);
   }
   function unregister(connection) {
     const profile = registeredProfiles.get(connection);
     if (!profile) return;
+    const key = profileKey(profile);
+    turns.retireProfiles(peer => profileKey(peer) === key);
     registeredProfiles.delete(connection);
-    names.delete(profileKey(profile));
+    names.delete(key);
     publishDriver(profile.driver);
   }
   function belongsTo(model, connection) {
     const profile = registeredProfiles.get(connection);
-    return profile && model?.provider === drivers.get(profile.driver) && model.id.endsWith(' ' + connection);
+    return profile && isRemote(model) && model.provider === drivers.get(profile.driver) &&
+      model.id.endsWith(' ' + connection);
   }
   async function switchBeforeRemoval(ctx, connection) {
     if (!belongsTo(ctx.model, connection)) return true;
@@ -289,12 +327,12 @@ export default async function remoteModel(pi) {
       throw error;
     }
     unregister(connection);
+    refreshScope(ctx);
     ctx.ui.notify('Connection removed.' + pickerHint(ctx), 'info');
   }
 
   async function applyCatalog(ctx, checked, expected) {
     const connection = connectionId(checked, ctx.modelRegistry);
-    const provider = driverProvider(checked.driver, ctx.modelRegistry);
     const previous = registeredProfiles.get(connection);
     const active = ctx.model;
     const previousLevel = pi.getThinkingLevel();
@@ -307,8 +345,9 @@ export default async function remoteModel(pi) {
       if (!replacement) return false;
     }
     try {
-      register(checked, connection);
+      const provider = register(checked, connection);
       await ctx.modelRegistry.refresh({ providers: [provider], allowNetwork: false });
+      if (!ownsProvider(provider)) throw new Error('The remote provider changed during refresh.');
       if (belongsTo(active, connection)) {
         const model = ctx.modelRegistry.find(
           provider,
@@ -327,13 +366,28 @@ export default async function remoteModel(pi) {
         pi.setThinkingLevel(previousLevel);
       }
       throw error;
+    } finally {
+      refreshScope(ctx);
     }
     return true;
   }
   for (const p of saved) registeredProfiles.set(connectionId(p, startupRegistry), p);
+  // Other extensions are still loading. Advertise the cached catalog for CLI lookup
+  // and scopes, but wait for the live registry before claiming a driver name.
+  const startupDrivers = new Map();
+  const startupProviders = new Map();
+  const visible = [];
   for (const driver of new Set(saved.map((p) => p.driver))) {
-    driverProvider(driver, startupRegistry);
-    publishDriver(driver);
+    const previousNames = new Set();
+    const provider = availableDriverName(driver, startupRegistry, previousNames);
+    // Databases from before alias tracking only contain the latest allocation.
+    if (!registeredProfiles.has(driver)) startupDrivers.set(driver, driver);
+    for (const name of previousNames) startupDrivers.set(name, driver);
+    startupDrivers.set(provider, driver);
+    startupProviders.set(driver, provider);
+    const routes = driverRoutes(driver);
+    startupRegistry.registerNativeProvider(makeProvider(provider, routes));
+    visible.push(...startupRegistry.getModels(provider).filter(model => routes.has(model.id)));
   }
   // Keep legacy selections as lookups. A connection name can also be another extension's provider.
   for (const [connection, profile] of registeredProfiles) {
@@ -341,18 +395,30 @@ export default async function remoteModel(pi) {
     aliases.set('remote-' + profileKey(profile), { connection, profile, prefix: profile.hostname + '/' });
   }
   function legacyModel(registry, provider, id) {
+    provider = provider.toLowerCase();
+    const driver = startupDrivers.get(provider);
+    if (driver) return registry.find(drivers.get(driver), id);
     const alias = aliases.get(provider);
     if (!alias || !id?.startsWith(alias.prefix)) return;
     return registry.find(drivers.get(alias.profile.driver), id.slice(alias.prefix.length) + ' ' + alias.connection);
   }
+  function exactModel(registry, provider, id) {
+    return registry.find(provider, id) ?? registry.getAll().find(m =>
+      m.provider.toLowerCase() === provider.toLowerCase() && m.id.toLowerCase() === id.toLowerCase());
+  }
+  function driverCandidates(provider) {
+    const current = startupProviders.get(startupDrivers.get(provider));
+    return visible.filter(model => model.provider === current)
+      .map(model => current === provider ? model : { ...model, provider });
+  }
   function resolveLegacyCli(provider, registry) {
     const alias = aliases.get(provider);
-    if (!alias) return;
-    const routes = new Map(alias.profile.models.map(model => [alias.prefix + model.id, { profile: alias.profile, model }]));
-    const legacy = makeProvider(provider, routes);
+    if (!alias && !startupDrivers.has(provider)) return;
+    const candidates = alias ? makeProvider(provider, aliasRoutes(alias)).getModels()
+      : driverCandidates(provider);
     // Pi resolves from the complete catalog and consults credentials only to break ties.
     // Let Pi apply its own longest-prefix, literal-ID, fuzzy and thinking-suffix rules.
-    const catalog = [...(registry?.getAll() ?? []), ...legacy.getModels()];
+    const catalog = [...(registry?.getAll() ?? []), ...candidates];
     const result = resolveCliModel({
       modelRuntime: {
         getModels: () => catalog,
@@ -364,54 +430,89 @@ export default async function remoteModel(pi) {
     if (result.model?.provider === provider && !result.warning) return result;
   }
   function qualifiedLegacySelection(registry, selected) {
+    // Pi may have picked a fuzzy match under a different spelling of a
+    // provider. Look up the original qualified ID before accepting that match.
+    const text = cli.model.trim();
+    if (!cli.provider && selected?.provider.includes('/') &&
+        text.toLowerCase().startsWith(selected.provider.toLowerCase() + '/')) return;
+    const slash = text.indexOf('/');
+    const name = cli.provider ?? (slash > 0 ? text.slice(0, slash).trim() : undefined);
+    const key = name?.toLowerCase();
+    if (startupDrivers.has(key) || aliases.has(key)) {
+      const requested = cli.provider ? text : text.slice(slash + 1).trim();
+      const suffix = requested.match(/:(off|minimal|low|medium|high|xhigh|max)$/);
+      const exact = exactModel(registry, name, requested);
+      if (exact) return { target: exact };
+      if (suffix) {
+        const target = exactModel(registry, name, requested.slice(0, suffix.index));
+        if (target) return { target, thinkingLevel: suffix[1] };
+      }
+    }
     // A gateway can advertise the entire CLI reference as its literal model ID. Pi cannot
     // check SSH authentication under the old name because only the driver owns credentials.
     if (cli.provider || !cli.model?.includes('/') || !selected) return;
     const provider = cli.model.split('/')[0].trim().toLowerCase();
-    const alias = aliases.get(provider);
-    if (!alias || selected.provider.toLowerCase() === provider) return;
+    if (selected.provider.toLowerCase() === provider) return;
     const reference = cli.model.trim().toLowerCase();
     const id = selected.id.toLowerCase();
     if (reference !== id && reference.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, '') !== id) return;
     const resolved = resolveLegacyCli(provider, registry);
-    if (resolved) return { target: registry.find(provider, resolved.model.id) ??
+    if (resolved) return { target: exactModel(registry, provider, resolved.model.id) ??
       legacyModel(registry, provider, resolved.model.id), thinkingLevel: resolved.thinkingLevel };
   }
-  // Pi resolves CLI references from the complete catalog before session_start. A private,
-  // lookup-only catalog can advertise the old provider/id pairs without owning those providers.
-  // The available catalog (including --list-models and scopes) contains only runnable models.
-  let cliCatalog;
+  function aliasRoutes({ profile, prefix }) {
+    return new Map(profile.models.map(model => [prefix + model.id, { profile, model }]));
+  }
+  // The CLI needs independent authenticated providers to detect ambiguous bare IDs.
+  // Keep their names stable for copyable diagnostics, private to this Pi installation.
+  const cliCatalog = 'ssh-' + createHash('sha256').update(dir).digest('hex').slice(0, 16);
+  const models = [];
   const cliPeers = new Map();
+  const temporary = [];
+  function advertise(provider) {
+    pi.registerProvider(provider);
+    temporary.push(provider);
+  }
   if (cli.model && aliases.size) {
-    cliCatalog = 'pi-remote-model-lookup-' + randomUUID();
-    const models = [];
     const explicitProvider = cli.provider?.toLowerCase();
     const reference = cli.model.trim().toLowerCase();
     const rawId = reference.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, '');
     const prefixHint = reference.includes('/') ? reference.split('/')[0].trim() : undefined;
     const namedProvider = explicitProvider ?? prefixHint;
     const namedMatch = !explicitProvider && resolveLegacyCli(prefixHint);
-    for (const [provider, { profile, prefix }] of aliases) {
-      if (explicitProvider && provider !== explicitProvider) continue;
-      const routes = new Map(profile.models.map(model => [prefix + model.id, { profile, model }]));
+    // Until the public driver is bound, only the catalog itself has SSH auth.
+    // A bare model ID must still tie with authenticated matches on other providers.
+    for (const model of visible) {
+      models.push(model.provider === namedProvider ? model : { ...model, provider: cliCatalog });
+    }
+    if (startupDrivers.has(namedProvider) &&
+        startupProviders.get(startupDrivers.get(namedProvider)) !== namedProvider) {
+      for (const model of driverCandidates(namedProvider)) models.push({ ...model, api: cliCatalog });
+    }
+    for (const [provider, alias] of aliases) {
+      const { profile, prefix } = alias;
+      const routes = aliasRoutes(alias);
       if (provider === namedProvider) {
         for (const model of makeProvider(provider, routes).getModels()) models.push({ ...model, api: cliCatalog });
       }
-      if (explicitProvider || namedMatch) continue;
+      const peerId = cliCatalog + '/' + (prefix ? provider : 'remote-' + profileKey(profile) + '/' + profile.hostname);
+      const qualified = explicitProvider === peerId || (!explicitProvider && reference.startsWith(peerId + '/'));
+      if (!qualified && (explicitProvider || namedMatch)) continue;
       // Each legacy provider is an independently authenticated candidate for a bare ID.
       // Pi can then report ambiguity before any provider receives the prompt.
-      const peerId = cliCatalog + '-' + provider;
       const peer = makeProvider(peerId, routes);
       const matches = peer.getModels().filter(model =>
-        model.id.toLowerCase().includes(rawId) || model.name.toLowerCase().includes(rawId));
+        qualified || model.id.toLowerCase().includes(rawId) || model.name.toLowerCase().includes(rawId));
       if (!matches.length) continue;
-      pi.registerProvider({ ...peer, getModels: () => matches, filterModels: () => [] });
+      advertise({ ...peer, getModels: () => matches, filterModels: () => [] });
       cliPeers.set(peerId, provider);
     }
-    pi.registerProvider({
+  }
+  if (saved.length) {
+    advertise({
       ...makeProvider(cliCatalog, new Map()),
-      getModels: () => models,
-      filterModels: () => [],
+      getModels: () => cli.model ? models : visible,
+      filterModels: () => visible,
     });
   }
   function prepareSelection(model, ctx) {
@@ -419,69 +520,291 @@ export default async function remoteModel(pi) {
     const selection = [...registeredProfiles].find(([name]) => belongsTo(model, name));
     turns.prepare(selection?.[1], model?.id);
   }
+  async function bindDrivers(ctx, reload) {
+    const registry = ctx.modelRegistry;
+    for (const provider of temporary) {
+      if (registry.getRegisteredNativeProvider(provider.id) === provider) pi.unregisterProvider(provider.id);
+    }
+    temporary.length = 0;
+    for (const driver of startupProviders.keys()) publishDriver(driver);
+    // Reload can unregister and re-register the same router. Wait for all
+    // providers' availability snapshots before checking the saved selection.
+    await registry.refresh({ providers: reload ? undefined : [...drivers.values()], allowNetwork: false });
+    refreshScope(ctx);
+  }
+  function refreshScope(ctx) {
+    // Pi cycles the objects it saved before session_start. Keep those entries
+    // in sync with the bound driver, including after refresh and rollback.
+    for (const item of ctx.scopedModels) {
+      if (item.model.api !== 'pi-remote-model-' + item.model.provider) continue;
+      const bound = legacyModel(ctx.modelRegistry, item.model.provider, item.model.id);
+      if (isRemote(bound)) item.model = bound;
+    }
+  }
+  function resolveStartupModel(registry, selected) {
+    if (!selected) return;
+    if (selected.provider === cliCatalog) {
+      const model = visible.find(m => m.id === selected.id);
+      if (model) return legacyModel(registry, model.provider, model.id);
+    } else if (cliPeers.has(selected.provider)) {
+      return legacyModel(registry, cliPeers.get(selected.provider), selected.id);
+    } else if (selected.api === cliCatalog || visible.includes(selected)) {
+      // A real provider's exact model has priority regardless of extension load order.
+      return exactModel(registry, selected.provider, selected.id) ?? legacyModel(registry, selected.provider, selected.id);
+    }
+  }
+  // Use a non-routing selection while the saved destination is missing. Pi can
+  // then distinguish picking the only real model from refreshing its catalog.
+  const unavailable = { provider: cliCatalog + '/unavailable', id: 'choose-model' };
+  const isUnavailable = model => /^ssh-[a-f0-9]{16}\/unavailable$/.test(model?.provider) &&
+    (model.modelId ?? model.model ?? model.id) === unavailable.id;
+  let placeholder;
+  function clearPlaceholder() {
+    if (placeholder && liveRegistry.find(unavailable.provider, unavailable.id) === placeholder)
+      pi.unregisterVirtualModel(unavailable.provider, unavailable.id);
+    placeholder = undefined;
+  }
+  async function requireSelection(ctx, level) {
+    if (!placeholder) {
+      pi.registerVirtualModel({
+        ...unavailable, name: 'Choose a model to continue', thinkingLevels,
+        route() { throw new Error(missingProvider); },
+      });
+      placeholder = ctx.modelRegistry.find(unavailable.provider, unavailable.id);
+    }
+    if (!isUnavailable(ctx.model) && !(await pi.setModel(placeholder))) throw new Error(missingProvider);
+    if (level !== undefined) pi.setThinkingLevel(level);
+    turns.prepare(undefined);
+  }
+  function recordedSelection(branch, registry) {
+    // Skip temporary selections and their errors, including blocked requests
+    // written by older versions. They say nothing about the model that answered.
+    let change, response;
+    const changes = new Set();
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      if (entry.type === 'model_change') {
+        if (isUnavailable(entry)) {
+          if (change || response) break;
+          continue;
+        }
+        change ??= entry;
+        if (response || entry.provider !== change.provider || entry.modelId !== change.modelId) break;
+        changes.add(entry.id);
+      } else if (entry.type === 'message' && entry.message.role === 'assistant') {
+        const message = entry.message;
+        if (isUnavailable(message) || (message.stopReason === 'error' &&
+            message.errorMessage?.startsWith('The saved provider is unavailable. Choose a model in /model'))) continue;
+        if (change && (change.provider !== message.provider || change.modelId !== message.model)) break;
+        response = message;
+        break;
+      }
+    }
+    const choice = change ?? branch.findLast(e => e.type === 'model_change' && !isUnavailable(e));
+    if (choice) changes.add(choice.id);
+    const saved = choice && branch.findLast(e => e.type === 'custom' && e.customType === selectionEntry &&
+      changes.has(e.data?.change) && e.data.provider === choice.provider && e.data.modelId === choice.modelId)?.data;
+    // A deliberate switch can change only the transport. Older duplicate
+    // model_change entries without a marker still defer to the last reply.
+    if (saved && (change || saved.api === 'pi-virtual')) return saved;
+    if (!response) return saved ?? change;
+    // A virtual choice survives physical responses. A new virtual registration
+    // with the exact identity of the historical SSH reply cannot claim it.
+    if (choice && (choice.provider !== response.provider || choice.modelId !== response.model) &&
+        registry.find(choice.provider, choice.modelId)?.api === 'pi-virtual') return choice;
+    // Names are local to a Pi installation. The same suffix elsewhere may
+    // describe an unrelated peer, even when the API and model ID match.
+    if (saved && saved.provider === response.provider && saved.modelId === response.model &&
+        saved.api === response.api) return saved;
+    return { provider: response.provider, modelId: response.model, api: response.api };
+  }
+  function availableNative(registry, model) {
+    // A virtual router can forward the conversation to SSH.
+    return model && model.api !== 'pi-virtual' && !isRemote(model) && registry.hasConfiguredAuth(model);
+  }
+  function reloadSelection(branch, current) {
+    const snapshot = branch.findLastIndex(e => e.type === 'custom' && e.customType === reloadEntry);
+    if (snapshot < 0) return;
+    // RPC can change the model or thinking level while extensions are binding.
+    // Even a same-ID switch writes model_change, though Pi skips model_select.
+    const updates = branch.slice(snapshot + 1);
+    const change = updates.findLast(e => e.type === 'model_change');
+    if (current && change?.provider === current.provider && change.modelId === current.id)
+      return { model: modelIdentity(current), level: pi.getThinkingLevel() };
+    const saved = branch[snapshot].data;
+    const thinking = updates.findLast(e => e.type === 'thinking_level_change');
+    return thinking ? { ...saved, level: thinking.thinkingLevel } : saved;
+  }
+  function savedSelection(ctx, branch, hasHistory, reload) {
+    const registry = ctx.modelRegistry;
+    const projection = hasHistory || reload ? ctx.sessionManager.buildSessionProjection() : undefined;
+    const active = reload && reloadSelection(branch, ctx.model);
+    const selection = active?.model ?? (projection && recordedSelection(branch, registry));
+    if (selection) {
+      const { provider, modelId, api } = selection;
+      const level = active?.level ?? projection.thinkingLevel;
+      const remote = selection.peer ? modelOnPeer(selection.peer, selection.remoteId)
+        : legacyModel(registry, provider, modelId);
+      const exact = exactModel(registry, provider, modelId);
+      if (api === 'pi-remote-model-' + provider) {
+        if (isRemote(remote) && registry.hasConfiguredAuth(remote)) return { target: remote, level };
+        return { blocked: true, level };
+      }
+      // A router can enforce policy on each request. Its last physical
+      // destination is not a substitute when the router is no longer present.
+      if (api === 'pi-virtual') {
+        if (exact?.api === api && registry.hasConfiguredAuth(exact)) return { target: exact, level };
+        return { blocked: true, level };
+      }
+      if (api && !api.startsWith('pi-remote-model-')) {
+        if (availableNative(registry, exact)) return { target: exact, level };
+        // Respect Pi's native fallback. Never let an implicit SSH default
+        // receive a native conversation, even when the old ID has disappeared.
+        return { missingNative: true, level };
+      }
+      const target = exact ?? remote;
+      if (target && registry.hasConfiguredAuth(target)) return { target, level };
+      // A legacy model_change without a response has no transport information.
+      // A missing destination is not permission to send the branch over SSH.
+      if (!api) return { missingNative: true, level };
+    }
+    if (reload) return;
+    const { defaultProvider, defaultModel, modelThinkingLevels } = pi.getSettings();
+    if (!defaultProvider || !defaultModel) return;
+    const remote = legacyModel(registry, defaultProvider, defaultModel);
+    if (!remote) return;
+    const target = exactModel(registry, defaultProvider, defaultModel) ?? remote;
+    if (!registry.hasConfiguredAuth(target)) return;
+    const scoped = ctx.scopedModels.find(item => item.model.provider === target.provider && item.model.id === target.id);
+    if (!hasHistory && ctx.scopedModels.length && !scoped) return;
+    const level = hasHistory ? projection.thinkingLevel
+      : scoped?.thinkingLevel ?? modelThinkingLevels?.[target.provider + '/' + target.id] ??
+        modelThinkingLevels?.[defaultProvider + '/' + defaultModel];
+    return { target, level };
+  }
+  function modelOnPeer(key, id) {
+    const connection = names.get(key);
+    const profile = registeredProfiles.get(connection);
+    if (profile && profileKey(profile) === key)
+      return liveRegistry.find(drivers.get(profile.driver), id + ' ' + connection);
+  }
+  function modelIdentity(model) {
+    const identity = { provider: model.provider, modelId: model.id, api: model.api };
+    for (const [name, profile] of registeredProfiles) {
+      if (!belongsTo(model, name)) continue;
+      return { ...identity, peer: profileKey(profile), remoteId: model.id.slice(0, -name.length - 1) };
+    }
+    return identity;
+  }
+  let intended;
+  function rememberSelection(model, persist = false) {
+    intended = undefined;
+    if (!sessionManager || !model || isUnavailable(model)) return;
+    const remote = isRemote(model);
+    if (!remote && !persist) return;
+    const branch = sessionManager.getBranch();
+    const change = branch.findLast(e => e.type === 'model_change');
+    if (remote) intended = { model: modelIdentity(model), change: change?.id };
+    if (!persist || change?.provider !== model.provider || change.modelId !== model.id) return;
+    if (branch.findLast(e => e.type === 'custom' && e.customType === selectionEntry)?.data?.change === change.id) return;
+    pi.appendEntry(selectionEntry, { change: change.id, ...(intended?.model ?? modelIdentity(model)) });
+  }
+  function stillSelected(selection) {
+    return selection.change === sessionManager.getBranch().findLast(e => e.type === 'model_change')?.id;
+  }
+  // Pi can process RPC input while an earlier extension's session_start
+  // handler is running. Install the gate before any startup handlers run.
+  const ready = Promise.withResolvers();
+  let rebinding;
+  async function reconcileDrivers(ctx) {
+    await ready.promise;
+    // An RPC prompt can arrive during resources_discover, after the new
+    // provider is published but before the active selection is restored.
+    while (rebinding) await rebinding;
+    const lost = [...drivers].filter(([, provider]) => !ownsProvider(provider));
+    if (!lost.length) return;
+    rebinding = rebindDrivers(ctx, lost);
+    try {
+      await rebinding;
+    } finally {
+      rebinding = undefined;
+    }
+  }
+  async function rebindDrivers(ctx, lost) {
+    const previous = intended;
+    const providers = lost.map(([driver]) => publishDriver(driver));
+    await ctx.modelRegistry.refresh({ providers, allowNetwork: false });
+    refreshScope(ctx);
+    // Provider registration can silently replace Pi's active model. An explicit
+    // setModel, including a same-ID selection, writes a branch entry instead.
+    if (previous && lost.some(([, id]) => id === previous.model.provider) && stillSelected(previous)) {
+      const level = pi.getThinkingLevel();
+      const target = modelOnPeer(previous.model.peer, previous.model.remoteId);
+      if (!isRemote(target) || !(await pi.setModel(target))) await requireSelection(ctx, level);
+      else pi.setThinkingLevel(level);
+    }
+    rememberSelection(ctx.model, Boolean(previous));
+  }
   pi.on('session_start', async (event, ctx) => {
+    try {
+      await startSession(event, ctx);
+    } finally {
+      ready.resolve();
+    }
+  });
+  async function startSession(event, ctx) {
     sessionManager = ctx.sessionManager;
+    liveRegistry = ctx.modelRegistry;
     turns.workspaceCwd = ctx.cwd;
     const selected = ctx.model;
-    let target, level = pi.getThinkingLevel();
-    if (cliCatalog) {
-      pi.unregisterProvider(cliCatalog);
-      for (const provider of cliPeers.keys()) pi.unregisterProvider(provider);
-      if (cliPeers.has(selected?.provider)) {
-        target = legacyModel(ctx.modelRegistry, cliPeers.get(selected.provider), selected.id);
-      } else if (selected?.api === cliCatalog) {
-        // A real provider's exact model has priority regardless of extension load order.
-        target = ctx.modelRegistry.getAll().find(m =>
-          m.provider.toLowerCase() === selected.provider.toLowerCase() && m.id.toLowerCase() === selected.id.toLowerCase()
-        ) ?? legacyModel(ctx.modelRegistry, selected.provider, selected.id);
-      } else if (event.reason !== 'reload') {
-        const named = qualifiedLegacySelection(ctx.modelRegistry, selected);
-        if (named) {
-          target = named.target;
-          level = named.thinkingLevel ?? level;
-        }
+    const initialLevel = pi.getThinkingLevel();
+    const reload = event.reason === 'reload';
+    if (saved.length || reload) await bindDrivers(ctx, reload);
+    const branch = ctx.sessionManager.getBranch();
+    const hasHistory = branch.some(e => e.type === 'message');
+    const explicit = event.reason === 'startup' && cli.model;
+    const restored = !explicit ? savedSelection(ctx, branch, hasHistory, reload) : undefined;
+    const startup = resolveStartupModel(ctx.modelRegistry, selected);
+    const fallback = startup ?? ctx.model;
+    if (restored?.blocked || (restored?.missingNative && !availableNative(ctx.modelRegistry, fallback))) {
+      await requireSelection(ctx, restored.level);
+    } else if (reload && !restored?.target && !isUnavailable(ctx.model)) {
+      const current = ctx.model;
+      if (isRemote(current)) {
+        const registered = ctx.modelRegistry.find(current.provider, current.id);
+        if (registered && current !== registered) await updateActiveModel(registered, ctx);
       }
-      cliCatalog = undefined;
-    }
-    if (aliases.size && !cli.model && event.reason !== 'reload') {
-      const branch = ctx.sessionManager.getBranch();
-      const hasHistory = branch.some(e => e.type === 'message');
-      let restored;
-      if (hasHistory) {
-        const saved = ctx.sessionManager.buildSessionProjection();
-        // A saved virtual selection survives its physical responses. A virtual fallback
-        // has no such selection on the saved branch.
-        const change = branch.findLast(e => e.type === 'model_change');
-        const selection = change && ctx.modelRegistry.find(change.provider, change.modelId)?.api === 'pi-virtual'
-          ? change : saved.model;
-        if (selection) {
-          const savedModel = ctx.modelRegistry.find(selection.provider, selection.modelId);
-          if (savedModel) restored = ctx.modelRegistry.hasConfiguredAuth(savedModel);
-          else target = legacyModel(ctx.modelRegistry, selection.provider, selection.modelId);
+    } else if (saved.length || restored?.target || (explicit && hasHistory)) {
+      const named = explicit ? qualifiedLegacySelection(ctx.modelRegistry, selected) : undefined;
+      const target = restored?.target ?? named?.target ?? startup ?? (explicit && hasHistory ? selected : undefined);
+      // The temporary catalog's clamped default is not a user preference. Let Pi
+      // choose the canonical model's settings unless a more specific choice exists.
+      let level = (event.reason === 'startup' ? cli.thinking : undefined) ?? named?.thinkingLevel ?? restored?.level;
+      if (event.reason === 'startup' && (cliThinking || (explicit && hasHistory))) level ??= initialLevel;
+      if (target) {
+        if (!explicit && !hasHistory) {
+          level ??= ctx.scopedModels.find(item => item.model.provider === target.provider &&
+            item.model.id === target.id)?.thinkingLevel;
         }
-        level = saved.thinkingLevel;
-      }
-      if (!target && !restored && (hasHistory || !ctx.scopedModels.length)) {
-        const { defaultProvider, defaultModel, modelThinkingLevels, defaultThinkingLevel } = pi.getSettings();
-        if (defaultProvider && !ctx.modelRegistry.find(defaultProvider, defaultModel)) {
-          target = legacyModel(ctx.modelRegistry, defaultProvider, defaultModel);
-          if (!hasHistory) level = modelThinkingLevels?.[defaultProvider + '/' + defaultModel] ?? defaultThinkingLevel;
+        const current = ctx.model;
+        const same = current?.provider === target.provider && current.id === target.id && current.api === target.api;
+        const recorded = explicit && hasHistory && recordedSelection(branch, ctx.modelRegistry);
+        const override = recorded && (recorded.provider !== target.provider || recorded.modelId !== target.id ||
+          (recorded.api && recorded.api !== target.api) ||
+          (recorded.peer && recorded.peer !== modelIdentity(target).peer));
+        if ((!same || override) && !(await pi.setModel(target)))
+          throw new Error('Could not select ' + target.provider + '/' + target.id);
+        if (cli.model && selected && isRemote(target) && !hasHistory) {
+          const levels = pi.getSettings().modelThinkingLevels;
+          const alias = cliPeers.get(selected.provider) ?? selected.provider;
+          level ??= levels?.[target.provider + '/' + target.id] ?? levels?.[alias + '/' + selected.id];
         }
+        if (level !== undefined) pi.setThinkingLevel(level);
       }
-    }
-    if (target && target !== selected) {
-      await pi.setModel(target);
-      level = cli.thinking ?? level;
-      if (target.thinkingLevelMap?.[level] != null) pi.setThinkingLevel(level);
-    }
-    const current = ctx.model;
-    if (current && [...drivers.values()].includes(current.provider)) {
-      const registered = ctx.modelRegistry.find(current.provider, current.id);
-      if (registered && current !== registered && event.reason === 'reload')
-        await updateActiveModel(registered, ctx);
-      if (event.reason !== 'reload' && !ctx.sessionManager.getBranch().some((e) => e.type === 'message'))
+      if (!level && isRemote(ctx.model) && !hasHistory)
         useRemoteDefault(ctx.model, ctx);
     }
+    rememberSelection(ctx.model, reload || explicit || isRemote(ctx.model) || ctx.model?.api === 'pi-virtual');
     prepareSelection(ctx.model, ctx);
     if (invalid.length)
       ctx.ui.notify(
@@ -490,8 +813,31 @@ export default async function remoteModel(pi) {
       );
     if (ctx.hasUI && !profilesIn(dir).length)
       ctx.ui.setStatus('remote-model', 'Remote models: /remote-model to connect');
+  }
+  pi.on('resources_discover', (_event, ctx) => reconcileDrivers(ctx));
+  // Pi reads the active model after turn_start for both initial requests and
+  // tool continuations. Other extensions can register providers in between.
+  pi.on('turn_start', (_event, ctx) => reconcileDrivers(ctx));
+  pi.on('message_end', ({ message }, ctx) => {
+    if (message.role === 'user') return reconcileDrivers(ctx);
+  });
+  pi.on('context_with_system', (_event, ctx) => {
+    // Pi has already chosen a provider for this request. If a later callback
+    // displaced it, withhold the transcript and rebind at agent_end for retry.
+    if (!intended || ownsProvider(intended.model.provider) || !stillSelected(intended)) return;
+    ctx.abort();
+    ctx.ui.notify('The SSH provider changed during the request. Retry the prompt.', 'error');
+    return { messages: [{ role: 'system', content: '', timestamp: 0 }] };
+  });
+  pi.on('input', async (_event, ctx) => {
+    await reconcileDrivers(ctx);
+    if (!ctx.hasUI || !isUnavailable(ctx.model)) return;
+    ctx.ui.notify(missingProvider, 'error');
+    return { action: 'handled' };
   });
   pi.on('model_select', ({ model, previousModel, source }, ctx) => {
+    if (!isUnavailable(model)) clearPlaceholder();
+    rememberSelection(model, source !== 'restore');
     prepareSelection(model, ctx);
     if (
       source !== 'restore' &&
@@ -499,10 +845,19 @@ export default async function remoteModel(pi) {
     )
       useRemoteDefault(model, ctx);
   });
-  pi.on('session_shutdown', (_event, ctx) => {
+  pi.on('session_shutdown', (event, ctx) => {
     clearProgress(ctx);
     const idle = turns.idle;
     try {
+      // Reload keeps the live selection, which may differ from both the last
+      // response and the original CLI flags. Capture it before Pi rebinds APIs.
+      if (event.reason === 'reload') {
+        // A reload command can run immediately after another extension
+        // replaces the provider, before the next input or turn_start.
+        const model = intended && stillSelected(intended) ? intended.model
+          : ctx.model && !isUnavailable(ctx.model) ? modelIdentity(ctx.model) : undefined;
+        pi.appendEntry(reloadEntry, { model, level: pi.getThinkingLevel() });
+      }
       if (idle?.connection.forkSource && ctx.sessionManager.getSessionFile() &&
           idle.sessionId === ctx.sessionManager.getSessionId()) {
         // Only publish a source once we stop extending it. Resumed or parallel Pi sessions fork it.
@@ -510,11 +865,21 @@ export default async function remoteModel(pi) {
       }
     } finally {
       turns.closeAll();
+      // Reload reuses Pi's registry. Leave any replacement registered by another extension intact.
+      if (event.reason === 'reload') {
+        clearPlaceholder();
+        for (const [id, provider] of published) {
+          if (ctx.modelRegistry.getRegisteredNativeProvider(id) === provider) pi.unregisterProvider(id);
+        }
+      }
     }
   });
   pi.on('agent_end', async (_event, ctx) => {
     clearProgress(ctx);
     turns.closeAll(true);
+    // A preceding agent_end handler may have replaced the active provider.
+    // Rebind it before a usage update republishes the same catalog.
+    await reconcileDrivers(ctx);
     const observed = new Map(turns.contextWindows);
     turns.contextWindows.clear();
     for (const [profile, windows] of observed) {

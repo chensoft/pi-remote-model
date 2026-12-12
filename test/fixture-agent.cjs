@@ -128,6 +128,14 @@ async function handle(m) {
       }
       configOptions = result.configOptions;
       updateThinkingSelector();
+      if (process.env.FIXTURE_OPEN_SIZE_CHANGE) {
+        const announce = update => send({method: 'session/update', params: {sessionId, update}});
+        announce({sessionUpdate: 'config_option_update', configOptions});
+        announce({sessionUpdate: 'usage_update', size: 32768, used: 0});
+        configOptions.find(o => o.id === 'context_size').currentValue = '65536';
+        if (process.env.FIXTURE_OPEN_SIZE_CHANGE === 'notify')
+          announce({sessionUpdate: 'config_option_update', configOptions});
+      }
       const initialSelector = process.env.FIXTURE_DELAYED_SELECTOR;
       if (initialSelector) {
         const partial = [{ ...configOptions[0], options: configOptions[0].options.slice(0, 1) }];
@@ -163,6 +171,10 @@ async function handle(m) {
       if (m.params.configId === 'effort-' + model && process.env.FIXTURE_FEATURES) {
         assert.ok(configOptions[1].options.some((o) => o.value === m.params.value));
         if (process.env.FIXTURE_FEATURES !== 'reject') configOptions[1].currentValue = m.params.value;
+        if (process.env.FIXTURE_RESET_TEMPERATURE)
+          configOptions.find(o => o.id === 'temperature').currentValue = '0.5';
+        if (process.env.FIXTURE_RESET_MODE)
+          configOptions.find(o => o.id === 'workflow').currentValue = 'default';
         result = { configOptions };
         break;
       }
@@ -176,6 +188,13 @@ async function handle(m) {
       if (process.env.FIXTURE_PROMPT_LOG)
         fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
       const prompt = m.params.prompt.findLast(block => block.type === 'text')?.text;
+      if (process.env.FIXTURE_MODE_DRIFT) {
+        configOptions.find(o => o.id === 'workflow').currentValue = 'default';
+        send({method: 'session/update', params: {sessionId, update: {
+          sessionUpdate: 'config_option_update', configOptions,
+        }}});
+        await delay(30);
+      }
       if (prompt?.startsWith('Account for ')) {
         const {cost, warning} = JSON.parse(prompt.slice('Account for '.length));
         send({method: 'session/update', params: {sessionId, update: {
@@ -486,6 +505,8 @@ async function handle(m) {
         break;
       }
       const text = read.content.map((b) => b.text).join('');
+      if (process.env.FIXTURE_RESET_TEMPERATURE)
+        assert.equal(configOptions.find(o => o.id === 'temperature').currentValue, '1');
       send({
         method: 'session/update',
         params: {

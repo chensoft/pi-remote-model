@@ -18,6 +18,10 @@ const snapshot = () => [
       name: value,
     })),
   },
+  ...(scenario === 'mode-removes-model' ? [{
+    id: 'workflow', category: 'mode', type: 'select', currentValue: 'default',
+    options: [{ value: 'default' }, { value: 'plan' }],
+  }] : []),
 ];
 const notification = (sessionId = 'session') => ({
   method: 'session/update',
@@ -115,6 +119,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       current = params.modelId;
       return reply({});
     case 'session/set_config_option': {
+      if (scenario === 'mode-removes-model' && params.configId === 'workflow') {
+        current = 'small';
+        return reply({ configOptions: [{ ...snapshot()[1], currentValue: params.value }] });
+      }
       if (params.configId !== selectorId)
         return send({ id, error: { code: -32602, message: 'Stale selector ID' } });
       if (scenario === 'unconfirmed') return reply({});
