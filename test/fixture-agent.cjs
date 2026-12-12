@@ -44,6 +44,8 @@ let server,
   configOptions,
   model = 'small',
   injectedSteering;
+const topPOption = () => ({id: 'top_p', type: 'select', category: 'model_config', currentValue: '1',
+  options: ['0', '0.75', '1'].map((value) => ({value, name: value}))});
 function updateThinkingSelector() {
   if (!process.env.FIXTURE_FEATURES) return;
   const values = model === 'large' ? ['low', 'medium', 'high', 'xhigh'] : ['off', 'low'];
@@ -61,9 +63,9 @@ function updateThinkingSelector() {
     options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }],
   });
   if (process.env.FIXTURE_SAMPLING) {
-    configOptions.push({id: 'top_p', type: 'select', category: 'model_config', currentValue: '1',
-      options: ['0', '0.75', '1'].map((value) => ({value, name: value}))},
-      {id: 'do_sample', type: 'boolean', category: 'model_config', currentValue: true});
+    const enabled = process.env.FIXTURE_SAMPLING !== 'disabled';
+    if (enabled) configOptions.push(topPOption());
+    configOptions.push({id: 'do_sample', type: 'boolean', category: 'model_config', currentValue: enabled});
   }
 
 }
@@ -165,13 +167,19 @@ async function handle(m) {
           assert.equal(typeof m.params.value, 'boolean');
         } else assert.ok(parameter.options.some((o) => o.value === m.params.value));
         parameter.currentValue = m.params.value;
+        if (parameter.id === 'do_sample' && ['conditional', 'disabled'].includes(process.env.FIXTURE_SAMPLING)) {
+          if (parameter.currentValue) configOptions.push(topPOption());
+          else configOptions = configOptions.filter(o => o.id !== 'top_p');
+        }
         result = { configOptions };
         break;
       }
       if (m.params.configId === 'effort-' + model && process.env.FIXTURE_FEATURES) {
         assert.ok(configOptions[1].options.some((o) => o.value === m.params.value));
         if (process.env.FIXTURE_FEATURES !== 'reject') configOptions[1].currentValue = m.params.value;
-        if (process.env.FIXTURE_RESET_TEMPERATURE)
+        if (process.env.FIXTURE_RESET_TEMPERATURE === 'withdraw')
+          configOptions = configOptions.filter(o => o.id !== 'temperature');
+        else if (process.env.FIXTURE_RESET_TEMPERATURE)
           configOptions.find(o => o.id === 'temperature').currentValue = '0.5';
         if (process.env.FIXTURE_RESET_MODE)
           configOptions.find(o => o.id === 'workflow').currentValue = 'default';
@@ -188,11 +196,15 @@ async function handle(m) {
       if (process.env.FIXTURE_PROMPT_LOG)
         fs.appendFileSync(process.env.FIXTURE_PROMPT_LOG, JSON.stringify(m.params.prompt) + '\n');
       const prompt = m.params.prompt.findLast(block => block.type === 'text')?.text;
-      if (process.env.FIXTURE_MODE_DRIFT) {
-        configOptions.find(o => o.id === 'workflow').currentValue = 'default';
+      const changeSetting = (id, value) => {
+        configOptions.find(o => o.id === id).currentValue = value;
         send({method: 'session/update', params: {sessionId, update: {
           sessionUpdate: 'config_option_update', configOptions,
         }}});
+      };
+      if (process.env.FIXTURE_MODE_DRIFT || process.env.FIXTURE_TEMPERATURE_DRIFT === 'initial') {
+        if (process.env.FIXTURE_MODE_DRIFT) changeSetting('workflow', 'default');
+        else changeSetting('temperature', '1');
         await delay(30);
       }
       if (prompt?.startsWith('Account for ')) {
@@ -505,7 +517,8 @@ async function handle(m) {
         break;
       }
       const text = read.content.map((b) => b.text).join('');
-      if (process.env.FIXTURE_RESET_TEMPERATURE)
+      if (process.env.FIXTURE_TEMPERATURE_DRIFT === 'after-tool') changeSetting('temperature', '0.5');
+      if (process.env.FIXTURE_RESET_TEMPERATURE === '1')
         assert.equal(configOptions.find(o => o.id === 'temperature').currentValue, '1');
       send({
         method: 'session/update',

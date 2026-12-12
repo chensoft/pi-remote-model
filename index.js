@@ -111,7 +111,7 @@ export default async function remoteModel(pi) {
   const drivers = new Map();
   const published = new Map();
   const aliases = new Map();
-  let sessionManager, liveRegistry;
+  let sessionManager, liveRegistry, intended;
   const missingProvider = 'The saved provider is unavailable. Choose a model in /model or pass --model before continuing.';
   const modeEntry = 'remote-model-mode';
   const checkpointEntry = 'remote-model-session';
@@ -180,7 +180,21 @@ export default async function remoteModel(pi) {
       return turns.stream(route.profile, route.model.id, model, context, options, mode, checkpoint);
     };
     const peers = new Map([...routes.values()].map(({ profile }) => [profileKey(profile), profile]));
-    const auth = { name: 'SSH', resolve: async () => ({ auth: { apiKey: 'ssh-agent' }, source: 'SSH' }) };
+    const auth = {
+      name: 'SSH',
+      resolve: async () => {
+        // Pi checks auth before appending a same-ID set_model, which emits no
+        // model_select. If SSH still owns the name afterward, the choice is clear.
+        const selection = intended;
+        if (selection?.model.provider === provider) setImmediate(() => {
+          if (intended !== selection || !ownsProvider(provider)) return;
+          const change = sessionManager.getBranch().findLast(e => e.type === 'model_change');
+          if (change?.provider === provider && change.modelId === selection.model.modelId)
+            selection.change = change.id;
+        });
+        return { auth: { apiKey: 'ssh-agent' }, source: 'SSH' };
+      },
+    };
     if (peers.values().next().value?.driver === 'agy') auth.login = async (interaction) => {
       let profile = peers.values().next().value;
       if (peers.size > 1) {
@@ -579,39 +593,38 @@ export default async function remoteModel(pi) {
   function recordedSelection(branch, registry) {
     // Skip temporary selections and their errors, including blocked requests
     // written by older versions. They say nothing about the model that answered.
-    let change, response;
-    const changes = new Set();
+    let choice, response;
+    // A same-ID set_model can repeat a selection without a new marker.
+    // Track matching changes across replies and which ones came after the last reply.
+    const changes = new Map();
     for (let i = branch.length - 1; i >= 0; i--) {
       const entry = branch[i];
       if (entry.type === 'model_change') {
         if (isUnavailable(entry)) {
-          if (change || response) break;
+          if (choice) break;
           continue;
         }
-        change ??= entry;
-        if (response || entry.provider !== change.provider || entry.modelId !== change.modelId) break;
-        changes.add(entry.id);
-      } else if (entry.type === 'message' && entry.message.role === 'assistant') {
+        choice ??= entry;
+        if (entry.provider !== choice.provider || entry.modelId !== choice.modelId) break;
+        changes.set(entry.id, !response);
+      } else if (!response && entry.type === 'message' && entry.message.role === 'assistant') {
         const message = entry.message;
         if (isUnavailable(message) || (message.stopReason === 'error' &&
             message.errorMessage?.startsWith('The saved provider is unavailable. Choose a model in /model'))) continue;
-        if (change && (change.provider !== message.provider || change.modelId !== message.model)) break;
         response = message;
-        break;
       }
     }
-    const choice = change ?? branch.findLast(e => e.type === 'model_change' && !isUnavailable(e));
-    if (choice) changes.add(choice.id);
     const saved = choice && branch.findLast(e => e.type === 'custom' && e.customType === selectionEntry &&
       changes.has(e.data?.change) && e.data.provider === choice.provider && e.data.modelId === choice.modelId)?.data;
     // A deliberate switch can change only the transport. Older duplicate
     // model_change entries without a marker still defer to the last reply.
-    if (saved && (change || saved.api === 'pi-virtual')) return saved;
-    if (!response) return saved ?? change;
+    // Pi can record an aborted reply under a replacement provider before we block dispatch.
+    if (saved && (saved.blocked || changes.get(saved.change) || saved.api === 'pi-virtual')) return saved;
+    if (!response) return saved ?? choice;
     // A virtual choice survives physical responses. A new virtual registration
     // with the exact identity of the historical SSH reply cannot claim it.
     if (choice && (choice.provider !== response.provider || choice.modelId !== response.model) &&
-        registry.find(choice.provider, choice.modelId)?.api === 'pi-virtual') return choice;
+        (changes.get(choice.id) || registry.find(choice.provider, choice.modelId)?.api === 'pi-virtual')) return choice;
     // Names are local to a Pi installation. The same suffix elsewhere may
     // describe an unrelated peer, even when the API and model ID match.
     if (saved && saved.provider === response.provider && saved.modelId === response.model &&
@@ -643,6 +656,7 @@ export default async function remoteModel(pi) {
     if (selection) {
       const { provider, modelId, api } = selection;
       const level = active?.level ?? projection.thinkingLevel;
+      if (selection.blocked) return { blocked: true, level };
       const remote = selection.peer ? modelOnPeer(selection.peer, selection.remoteId)
         : legacyModel(registry, provider, modelId);
       const exact = exactModel(registry, provider, modelId);
@@ -696,7 +710,6 @@ export default async function remoteModel(pi) {
     }
     return identity;
   }
-  let intended;
   function rememberSelection(model, persist = false) {
     intended = undefined;
     if (!sessionManager || !model || isUnavailable(model)) return;
@@ -712,6 +725,20 @@ export default async function remoteModel(pi) {
   function stillSelected(selection) {
     return selection.change === sessionManager.getBranch().findLast(e => e.type === 'model_change')?.id;
   }
+  // A same-ID change carries no transport. If the provider also changed
+  // between observations, neither destination can safely inherit the branch.
+  function unresolvedSwitch() {
+    if (!intended || intended.displaced || ownsProvider(intended.model.provider)) return;
+    const change = sessionManager.getBranch().findLast(e => e.type === 'model_change');
+    if (change?.id === intended.change) {
+      intended.displaced = true;
+      return;
+    }
+    if (change?.provider !== intended.model.provider || change.modelId !== intended.model.modelId) return;
+    const blocked = { provider: change.provider, modelId: change.modelId, change: change.id, blocked: true };
+    pi.appendEntry(selectionEntry, blocked);
+    return blocked;
+  }
   // Pi can process RPC input while an earlier extension's session_start
   // handler is running. Install the gate before any startup handlers run.
   const ready = Promise.withResolvers();
@@ -721,6 +748,9 @@ export default async function remoteModel(pi) {
     // An RPC prompt can arrive during resources_discover, after the new
     // provider is published but before the active selection is restored.
     while (rebinding) await rebinding;
+    // Pi records a same-ID set_model without emitting model_select. Remember
+    // the new branch entry while the model still belongs to our provider.
+    if (intended && isRemote(ctx.model) && !stillSelected(intended)) rememberSelection(ctx.model, true);
     const lost = [...drivers].filter(([, provider]) => !ownsProvider(provider));
     if (!lost.length) return;
     rebinding = rebindDrivers(ctx, lost);
@@ -732,12 +762,15 @@ export default async function remoteModel(pi) {
   }
   async function rebindDrivers(ctx, lost) {
     const previous = intended;
+    const blocked = unresolvedSwitch();
     const providers = lost.map(([driver]) => publishDriver(driver));
     await ctx.modelRegistry.refresh({ providers, allowNetwork: false });
     refreshScope(ctx);
     // Provider registration can silently replace Pi's active model. An explicit
     // setModel, including a same-ID selection, writes a branch entry instead.
-    if (previous && lost.some(([, id]) => id === previous.model.provider) && stillSelected(previous)) {
+    if (blocked && previous === intended) {
+      await requireSelection(ctx, pi.getThinkingLevel());
+    } else if (previous && lost.some(([, id]) => id === previous.model.provider) && stillSelected(previous)) {
       const level = pi.getThinkingLevel();
       const target = modelOnPeer(previous.model.peer, previous.model.remoteId);
       if (!isRemote(target) || !(await pi.setModel(target))) await requireSelection(ctx, level);
@@ -789,7 +822,7 @@ export default async function remoteModel(pi) {
         const current = ctx.model;
         const same = current?.provider === target.provider && current.id === target.id && current.api === target.api;
         const recorded = explicit && hasHistory && recordedSelection(branch, ctx.modelRegistry);
-        const override = recorded && (recorded.provider !== target.provider || recorded.modelId !== target.id ||
+        const override = recorded && (recorded.blocked || recorded.provider !== target.provider || recorded.modelId !== target.id ||
           (recorded.api && recorded.api !== target.api) ||
           (recorded.peer && recorded.peer !== modelIdentity(target).peer));
         if ((!same || override) && !(await pi.setModel(target)))
@@ -824,7 +857,7 @@ export default async function remoteModel(pi) {
   pi.on('context_with_system', (_event, ctx) => {
     // Pi has already chosen a provider for this request. If a later callback
     // displaced it, withhold the transcript and rebind at agent_end for retry.
-    if (!intended || ownsProvider(intended.model.provider) || !stillSelected(intended)) return;
+    if (!intended || ownsProvider(intended.model.provider)) return;
     ctx.abort();
     ctx.ui.notify('The SSH provider changed during the request. Retry the prompt.', 'error');
     return { messages: [{ role: 'system', content: '', timestamp: 0 }] };
@@ -845,10 +878,20 @@ export default async function remoteModel(pi) {
     )
       useRemoteDefault(model, ctx);
   });
+  pi.on('agent_settled', () => {
+    // Observe replacements made by later agent_end handlers before an idle
+    // user explicitly selects the new provider under the same ID.
+    if (intended && !ownsProvider(intended.model.provider) && stillSelected(intended)) intended.displaced = true;
+  });
   pi.on('session_shutdown', (event, ctx) => {
     clearProgress(ctx);
     const idle = turns.idle;
     try {
+      // A same-ID switch to a replacement provider can be the last RPC
+      // command. Record it even if no further input triggers reconciliation.
+      const blocked = unresolvedSwitch();
+      if (!blocked && intended && !ownsProvider(intended.model.provider) && !stillSelected(intended))
+        rememberSelection(ctx.model, true);
       // Reload keeps the live selection, which may differ from both the last
       // response and the original CLI flags. Capture it before Pi rebinds APIs.
       if (event.reason === 'reload') {
@@ -856,7 +899,7 @@ export default async function remoteModel(pi) {
         // replaces the provider, before the next input or turn_start.
         const model = intended && stillSelected(intended) ? intended.model
           : ctx.model && !isUnavailable(ctx.model) ? modelIdentity(ctx.model) : undefined;
-        pi.appendEntry(reloadEntry, { model, level: pi.getThinkingLevel() });
+        pi.appendEntry(reloadEntry, { model: blocked ?? model, level: pi.getThinkingLevel() });
       }
       if (idle?.connection.forkSource && ctx.sessionManager.getSessionFile() &&
           idle.sessionId === ctx.sessionManager.getSessionId()) {

@@ -4,6 +4,7 @@ const scenario = process.argv[2];
 const send = (...frames) =>
   process.stdout.write(frames.map((frame) => JSON.stringify({ jsonrpc: '2.0', ...frame })).join('\n') + '\n');
 let current = 'small',
+  windowSize = '32768',
   selectorId = scenario === 'id-only-model' ? 'model' : 'engine',
   promptCount = 0;
 const snapshot = () => [
@@ -18,6 +19,10 @@ const snapshot = () => [
       name: value,
     })),
   },
+  ...(scenario === 'window-on-return' || (scenario === 'delayed-second-window' && current === 'small') ? [{
+    id: 'context_size', category: 'model_config', type: 'select', currentValue: windowSize,
+    options: [{ value: '32768' }, { value: '65536' }],
+  }] : []),
   ...(scenario === 'mode-removes-model' ? [{
     id: 'workflow', category: 'mode', type: 'select', currentValue: 'default',
     options: [{ value: 'default' }, { value: 'plan' }],
@@ -27,6 +32,9 @@ const notification = (sessionId = 'session') => ({
   method: 'session/update',
   params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: snapshot() } },
 });
+const usage = (sessionId, size) => ({
+  method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', size, used: 0 } },
+});
 createInterface({ input: process.stdin }).on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   const reply = (result) => send({ id, result });
@@ -34,10 +42,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'initialize':
       return reply({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } });
     case 'session/new':
+      if (scenario === 'early-window-switch') {
+        const initial = notification();
+        current = 'large';
+        return send(usage('session', 48000), initial, { id, result: { sessionId: 'session', configOptions: snapshot() } });
+      }
       if (scenario === 'early-usage' || scenario === 'delayed-usage') {
-        const usage = (sessionId, size) => ({
-          method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', size, used: 0 } },
-        });
         if (scenario === 'early-usage')
           return send(usage('session', 48000), usage('other', 96000), { id, result: { sessionId: 'session', configOptions: snapshot() } });
         reply({ sessionId: 'session', configOptions: snapshot() });
@@ -138,6 +148,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       if (scenario === 'rejected-selection') return reply({ configOptions: snapshot() });
       current = params.value;
+      if (scenario === 'delayed-second-window' && current === 'large')
+        setTimeout(() => send(usage('session', 96000)), 25);
       if (scenario === 'delayed-confirmation' || scenario === 'foreign-confirmation') {
         reply({});
         return setTimeout(
@@ -180,6 +192,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         },
       };
       const end = { id, result: { stopReason: 'end_turn' } };
+      if (scenario === 'window-on-return' && promptCount === 1) {
+        current = 'small';
+        windowSize = '65536';
+        return send(output, usage('session', 48000), end, notification());
+      }
       if (scenario === 'later-prompt-catalog' && promptCount === 1) {
         // Finish the first prompt after the discovery deadline, then announce the second model.
         return setTimeout(() => {

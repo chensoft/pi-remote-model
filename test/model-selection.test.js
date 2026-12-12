@@ -45,6 +45,16 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
   };
 }
 
+test('returning to a model with a changed context size invalidates its old usage window', async (t) => {
+  const peer = await openPeer(t, 'window-on-return');
+  for (const expected of [48000, 65536]) {
+    peer.prompt();
+    assert.deepEqual(await peer.next(), { type: 'text', text: 'large' });
+    if (expected === 48000) assert.equal((await peer.next()).type, 'usage_update');
+    assert.deepEqual(await peer.next(), { type: 'done', reason: 'end_turn', contextWindow: expected });
+  }
+});
+
 test('a mode change that withdraws the selected model stops generation', async (t) => {
   const peer = await openPeer(t, 'mode-removes-model');
   peer.prompt('large', 'plan');
@@ -53,7 +63,12 @@ test('a mode change that withdraws the selected model stops generation', async (
   assert.match(error.message, /Requested model "large".*no selected model/);
 });
 
-for (const scenario of ['early-usage', 'delayed-usage']) {
+test('discovery waits for a later model to publish its own window', async (t) => {
+  const { ready } = await openPeer(t, 'delayed-second-window', undefined, {}, true);
+  assert.deepEqual(ready.models.map((model) => model.contextWindow), [32768, 96000]);
+});
+
+for (const scenario of ['early-usage', 'delayed-usage', 'early-window-switch']) {
   test('initial discovery assigns the reported window only to the active model: ' + scenario, async (t) => {
     const { ready } = await openPeer(t, scenario, undefined, {}, true);
     assert.deepEqual(ready.models.map((model) => model.contextWindow), [48000, undefined]);
