@@ -510,7 +510,8 @@ export default async function remoteModel(pi) {
         for (const model of makeProvider(provider, routes).getModels()) models.push({ ...model, api: cliCatalog });
       }
       const peerId = cliCatalog + '/' + (prefix ? provider : 'remote-' + profileKey(profile) + '/' + profile.hostname);
-      const qualified = explicitProvider === peerId || (!explicitProvider && reference.startsWith(peerId + '/'));
+      const peerKey = peerId.toLowerCase();
+      const qualified = explicitProvider === peerKey || (!explicitProvider && reference.startsWith(peerKey + '/'));
       if (!qualified && (explicitProvider || namedMatch)) continue;
       // Each legacy provider is an independently authenticated candidate for a bare ID.
       // Pi can then report ambiguity before any provider receives the prompt.
@@ -519,7 +520,7 @@ export default async function remoteModel(pi) {
         qualified || model.id.toLowerCase().includes(rawId) || model.name.toLowerCase().includes(rawId));
       if (!matches.length) continue;
       advertise({ ...peer, getModels: () => matches, filterModels: () => [] });
-      cliPeers.set(peerId, provider);
+      cliPeers.set(peerKey, provider);
     }
   }
   if (saved.length) {
@@ -560,8 +561,8 @@ export default async function remoteModel(pi) {
     if (selected.provider === cliCatalog) {
       const model = visible.find(m => m.id === selected.id);
       if (model) return legacyModel(registry, model.provider, model.id);
-    } else if (cliPeers.has(selected.provider)) {
-      return legacyModel(registry, cliPeers.get(selected.provider), selected.id);
+    } else if (cliPeers.has(selected.provider.toLowerCase())) {
+      return legacyModel(registry, cliPeers.get(selected.provider.toLowerCase()), selected.id);
     } else if (selected.api === cliCatalog || visible.includes(selected)) {
       // A real provider's exact model has priority regardless of extension load order.
       return exactModel(registry, selected.provider, selected.id) ?? legacyModel(registry, selected.provider, selected.id);
@@ -741,10 +742,10 @@ export default async function remoteModel(pi) {
   }
   // Pi can process RPC input while an earlier extension's session_start
   // handler is running. Install the gate before any startup handlers run.
-  const ready = Promise.withResolvers();
+  let ready = Promise.withResolvers();
   let rebinding;
   async function reconcileDrivers(ctx) {
-    await ready.promise;
+    while (!ready.settled) await ready.promise;
     // An RPC prompt can arrive during resources_discover, after the new
     // provider is published but before the active selection is restored.
     while (rebinding) await rebinding;
@@ -779,10 +780,12 @@ export default async function remoteModel(pi) {
     rememberSelection(ctx.model, Boolean(previous));
   }
   pi.on('session_start', async (event, ctx) => {
+    const gate = ready.settled ? (ready = Promise.withResolvers()) : ready;
     try {
       await startSession(event, ctx);
     } finally {
-      ready.resolve();
+      gate.settled = true;
+      gate.resolve();
     }
   });
   async function startSession(event, ctx) {
@@ -827,9 +830,9 @@ export default async function remoteModel(pi) {
           (recorded.peer && recorded.peer !== modelIdentity(target).peer));
         if ((!same || override) && !(await pi.setModel(target)))
           throw new Error('Could not select ' + target.provider + '/' + target.id);
-        if (cli.model && selected && isRemote(target) && !hasHistory) {
+        if (explicit && selected && isRemote(target) && !hasHistory) {
           const levels = pi.getSettings().modelThinkingLevels;
-          const alias = cliPeers.get(selected.provider) ?? selected.provider;
+          const alias = cliPeers.get(selected.provider.toLowerCase()) ?? selected.provider;
           level ??= levels?.[target.provider + '/' + target.id] ?? levels?.[alias + '/' + selected.id];
         }
         if (level !== undefined) pi.setThinkingLevel(level);
@@ -837,13 +840,16 @@ export default async function remoteModel(pi) {
       if (!level && isRemote(ctx.model) && !hasHistory)
         useRemoteDefault(ctx.model, ctx);
     }
+    if (!isUnavailable(ctx.model)) clearPlaceholder();
     rememberSelection(ctx.model, reload || explicit || isRemote(ctx.model) || ctx.model?.api === 'pi-virtual');
     prepareSelection(ctx.model, ctx);
-    if (invalid.length)
+    if (invalid.length) {
       ctx.ui.notify(
         'Skipped invalid remote connections: ' + invalid.join(', ') + '. Open /remote-model to manage them.',
         'warning',
       );
+      invalid.length = 0;
+    }
     if (ctx.hasUI && !profilesIn(dir).length)
       ctx.ui.setStatus('remote-model', 'Remote models: /remote-model to connect');
   }
@@ -907,10 +913,11 @@ export default async function remoteModel(pi) {
         pi.appendEntry(checkpointEntry, { source: idle.connection.forkSource, scope: idle.scope, history: idle.history });
       }
     } finally {
+      intended = undefined;
       turns.closeAll();
+      clearPlaceholder();
       // Reload reuses Pi's registry. Leave any replacement registered by another extension intact.
       if (event.reason === 'reload') {
-        clearPlaceholder();
         for (const [id, provider] of published) {
           if (ctx.modelRegistry.getRegisteredNativeProvider(id) === provider) pi.unregisterProvider(id);
         }
@@ -936,7 +943,11 @@ export default async function remoteModel(pi) {
       const revisions = new Map();
       const saved = profilesIn(dir, undefined, revisions).find((candidate) => profileKey(candidate) === key);
       if (!isDeepStrictEqual(saved, profile)) continue;
-      await applyCatalog(ctx, { ...profile, models }, revisions.get(key + '.json'));
+      try {
+        await applyCatalog(ctx, { ...profile, models }, revisions.get(key + '.json'));
+      } catch {
+        // Ignore transient profile lock or concurrent provider changes during background persistence.
+      }
     }
   });
   pi.on('message_start', ({ message }, ctx) => {
@@ -976,11 +987,10 @@ export default async function remoteModel(pi) {
     signal.addEventListener('abort', entry.interrupt, { once: true });
   });
   pi.on('tool_execution_end', (event) => {
-    const entry = turns.pending.get(event.toolCallId);
-    if (entry?.interrupt)
-      entry.connection.toolRequests
-        .get(event.toolCallId)
-        ?.controller.signal.removeEventListener('abort', entry.interrupt);
+    turns.detachInterrupt(event.toolCallId);
+  });
+  pi.on('tool_result', (event) => {
+    turns.detachInterrupt(event.toolCallId);
   });
 
   pi.registerCommand('remote-mode', {
