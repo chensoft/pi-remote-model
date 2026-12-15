@@ -1143,7 +1143,7 @@ test('remote-model opens a model selector after adding, selecting, or refreshing
         } else if (frame.title === 'Remote agent') {
           value = 'Custom ACP agent';
         } else if (frame.options.includes('Select model')) {
-          value = phase === 'pick' ? 'Select model' : 'Test connection and refresh models';
+          value = phase === 'pick' ? 'Select model' : 'Refresh models';
         } else if (frame.title.startsWith('Select model')) {
           pickerTitles.push([phase, frame.title, frame.options]);
           if (phase === 'add') value = frame.options.find((o) => o.includes('small'));

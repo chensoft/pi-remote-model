@@ -141,8 +141,8 @@ test(
         const value =
           frame.title === 'Remote models'
             ? frame.options[1]
-            : frame.options.includes('Test connection and refresh models')
-              ? 'Test connection and refresh models'
+            : frame.options.includes('Refresh models')
+              ? 'Refresh models'
               : frame.options[0];
         send({ type: 'extension_ui_response', id: frame.id, value });
       } else if (frame.method === 'notify') {

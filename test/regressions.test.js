@@ -2100,7 +2100,7 @@ async function manage(config, select, prompt) {
 const refresh = (frame) => {
   if (frame.title === 'Remote models') return frame.options[1];
   if (frame.title.startsWith('Select model')) return undefined;
-  if (frame.options.includes('Test connection and refresh models')) return 'Test connection and refresh models';
+  if (frame.options.includes('Refresh models')) return 'Refresh models';
   return frame.options[0];
 };
 
@@ -2886,7 +2886,7 @@ for (const loaded of [true, false]) {
           else {
             await rm(file);
             await mkdir(file);
-            value = 'Test connection and refresh models';
+            value = 'Refresh models';
           }
           assert.ok(value, frame.title);
           send({ type: 'extension_ui_response', id: frame.id, value });
@@ -2942,11 +2942,11 @@ for (const action of ['remove', 'refresh']) {
           const { notifications } = await manage(concurrent, (menu) => {
             if (menu.title === 'Remote models') return selectPeer(menu);
             if (menu.title.startsWith('Select model')) return undefined;
-            return action === 'remove' ? 'Remove connection' : 'Test connection and refresh models';
+            return action === 'remove' ? 'Remove connection' : 'Refresh models';
           });
           assert.ok(notifications.some((n) => n.notifyType === 'info'));
           value = 'stale';
-        } else value = 'Test connection and refresh models';
+        } else value = 'Refresh models';
         send({ type: 'extension_ui_response', id: frame.id, value });
       } else if (frame.method === 'notify') {
         assert.equal(frame.notifyType, 'error');

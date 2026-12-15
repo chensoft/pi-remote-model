@@ -1,9 +1,19 @@
 {
   "name": "pi-remote-model",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Run a remote ACP agent over SSH with tools from your local Pi workspace.",
   "type": "module",
+  "main": "./index.js",
+  "author": "Jian Chen",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chensoft/pi-remote-model.git"
+  },
+  "homepage": "https://github.com/chensoft/pi-remote-model#readme",
+  "bugs": {
+    "url": "https://github.com/chensoft/pi-remote-model/issues"
+  },
   "keywords": [
     "pi-package",
     "pi",
@@ -14,6 +24,7 @@
     "index.js",
     "lib/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "pi": {
@@ -29,6 +40,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "prepublishOnly": "npm test"
   }
 }
