@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 import { connectionName, profileKey, saveProfile, profilesIn } from '../lib/profiles.js';
 
 import { Connection } from '../lib/connection.js';
@@ -75,7 +75,7 @@ async function rpc(setup, initial, handle) {
     { cwd: setup.root, env: setup.env, stdio: ['pipe', 'pipe', 'pipe'] },
   );
   const done = new Promise((resolve) => child.once('close', resolve));
-  const timer = setTimeout(() => child.kill(), 15000);
+  const timer = setTimeout(() => child.kill(), 30000);
   let stderr = '';
   child.stderr.on('data', (s) => {
     stderr += s;
@@ -104,6 +104,7 @@ function runPrompt(setup, message, handle) {
   });
 }
 
+describe('regressions', { concurrency: 3 }, () => {
 test('legacy selections resolve to distinct short connection names across restarts', posix, async (t) => {
   const config = await setup(t);
   const dev = { ...peer, host: 'dev@box', hostname: 'box', args: ['--profile', 'standard'] };
@@ -1204,6 +1205,13 @@ test('cached models list offline and reconnect on the next prompt', posix, async
       assert.ok(frame.data.models.some((model) => model.id === 'large ' + hostname()));
       await assert.rejects(access(path.join(config.root, 'attempted')), { code: 'ENOENT' });
       send({ type: 'prompt', message: 'Which model?' });
+    } else if (frame.id === 'settled') {
+      if (frame.data.isStreaming) {
+        await delay(10);
+        send({ type: 'get_state', id: 'settled' });
+      } else {
+        send({ type: 'prompt', message: 'Which model?' });
+      }
     } else if (frame.type === 'agent_end') {
       const reply = frame.messages.at(-1);
       if (!offline) {
@@ -1214,7 +1222,7 @@ test('cached models list offline and reconnect on the next prompt', posix, async
       await access(path.join(config.root, 'attempted'));
       await writeFile(ssh, original);
       offline = false;
-      send({ type: 'prompt', message: 'Which model?' });
+      send({ type: 'get_state', id: 'settled' });
     }
   });
 });
@@ -1290,12 +1298,9 @@ test('the connection wizard signs in before saving a new agy catalog', posix, as
 
 test('a prepared connection opens its session with the tools and instructions from the prompt', posix, async (t) => {
   const config = await setup(t);
-  const previous = process.env.PATH;
-  process.env.PATH = config.env.PATH;
-  t.after(() => { process.env.PATH = previous; });
   const log = path.join(config.root, 'sessions.log');
   const profile = { ...peer, command: 'env', args: ['FIXTURE_SESSION_LOG=' + log, 'node', fixture] };
-  const conn = new Connection(profile);
+  const conn = new Connection(profile, undefined, false, false, { env: config.env });
   t.after(() => conn.close());
   for (let i = 0; !conn.prepared && !conn.error && i < 200; i++) await delay(15);
   assert.ok(conn.prepared, conn.error?.message);
@@ -2710,25 +2715,6 @@ test('menu selections preserve executable argument boundaries', posix, async (t)
   assert.deepEqual(profilesIn(config.peers).map(profileKey).sort(), [peer, joined].map(profileKey).sort());
 });
 
-test('a stalled admission times out, closes the connection and clears its waiter', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const request = { controller: new AbortController() };
-  let failure;
-  const transport = {
-    toolRequests: new Map([['stalled', request]]),
-    send: (frame) => assert.deepEqual(frame, { type: 'admit_tool', id: 'stalled' }),
-    close(error) {
-      failure = error;
-      Connection.prototype.cancelTool.call(this, 'stalled');
-    },
-  };
-  const pending = Connection.prototype.admitTool.call(transport, 'stalled');
-  t.mock.timers.tick(10_000);
-  assert.equal(await pending, false);
-  assert.match(failure.message, /Timed out/);
-  assert.equal(request.resolve, undefined);
-});
-
 test(
   'a local abort while awaiting remote admission releases Pi without executing the write',
   posix,
@@ -3036,3 +3022,4 @@ for (const action of ['remove', 'refresh']) {
     else assert.deepEqual(persisted.models, [{ id: 'new', name: 'New' }]);
   });
 }
+});

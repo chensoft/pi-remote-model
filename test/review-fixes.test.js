@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -692,4 +692,203 @@ test('new session does not inherit CLI model thinking level onto default remote 
   assert.ok(state, stderr);
   assert.equal(state.model.id, 'large new-peer');
   assert.equal(state.thinkingLevel, 'high');
+});
+
+test('toggling mode and thinking reuses the live ACP session without reconnecting', posix, async (t) => {
+  const thinking = { current: 'high', options: [{ value: 'low' }, { value: 'high' }] };
+  const mode = { current: 'default', options: [{ value: 'default' }, { value: 'plan' }] };
+  const peer = {
+    host: 'reuse-host',
+    driver: 'acp',
+    command: process.execPath,
+    args: [fixture],
+    hostname: 'reuse-peer',
+    models: [{ id: 'large', name: 'Large', thinking, mode }],
+  };
+  const { root, env } = await setupPi(t, [peer]);
+  env.FIXTURE_FEATURES = 'enabled';
+  const sessionLog = path.join(root, 'sessions.log');
+  env.FIXTURE_SESSION_LOG = sessionLog;
+  const child = spawn(
+    'pi',
+    ['-ne', '-e', project, '--no-skills', '--mode', 'rpc', '--model', 'acp/large reuse-peer'],
+    { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+  let stderr = '';
+  child.stderr.on('data', (c) => {
+    stderr += c;
+  });
+  const lines = createInterface({ input: child.stdout });
+  const answers = [];
+  let step = 0;
+  child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which mode?' }) + '\n');
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'notify') {
+      assert.equal(frame.notifyType, 'info', frame.message);
+      child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which mode?' }) + '\n');
+    } else if (frame.type === 'response' && frame.command === 'set_thinking_level') {
+      child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which effort?' }) + '\n');
+    } else if (frame.type === 'agent_end') {
+      const reply = frame.messages.at(-1);
+      assert.equal(reply.stopReason, 'stop', JSON.stringify(reply));
+      answers.push(reply.content.map((b) => b.text || '').join(''));
+      step++;
+      if (step === 1) child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode plan' }) + '\n');
+      else if (step === 2) child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode --reset' }) + '\n');
+      else if (step === 3) child.stdin.write(JSON.stringify({ type: 'set_thinking_level', level: 'low' }) + '\n');
+      else break;
+    }
+  }
+  assert.deepEqual(answers, ['default', 'plan', 'default', 'low'], stderr);
+  assert.equal(await readFile(sessionLog, 'utf8'), 'new\n');
+});
+
+test('parallel MCP tool calls execute in one Pi assistant turn and return together', posix, async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pi-parallel-tools-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const parallelAgent = path.join(root, 'parallel-agent.cjs');
+  await writeFile(
+    parallelAgent,
+    `
+    const http = require('node:http');
+    const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+    let mcpUrl;
+    const callTool = (reqId, name, args) => new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: reqId, method: 'tools/call', params: { name, arguments: args } });
+      const req = http.request(mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      }, (res) => {
+        let data = '';
+        res.on('data', (c) => data += c);
+        res.on('end', () => resolve(JSON.parse(data)));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    require('node:readline').createInterface({ input: process.stdin }).on('line', async (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+      } else if (method === 'session/new') {
+        mcpUrl = params.mcpServers[0].url;
+        send({ id, result: { sessionId: 's1', models: { currentModelId: 'large', availableModels: [{ modelId: 'large', name: 'Large' }] } } });
+      } else if (method === 'session/prompt') {
+        const [r1, r2] = await Promise.all([
+          callTool(1, 'read', { path: 'a.txt' }),
+          callTool(2, 'read', { path: 'b.txt' }),
+        ]);
+        const combined = [r1.result.content[0].text.trim(), r2.result.content[0].text.trim()].join('+');
+        send({
+          method: 'session/update',
+          params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: combined } } },
+        });
+        send({ id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `,
+  );
+  const peer = {
+    host: 'parallel-host',
+    driver: 'acp',
+    command: process.execPath,
+    args: [parallelAgent],
+    hostname: 'parallel-peer',
+    models: [{ id: 'large', name: 'Large' }],
+  };
+  const agentDir = path.join(root, 'pi');
+  const peersDir = path.join(agentDir, 'remote-model', 'peers');
+  const bin = path.join(root, 'bin');
+  await mkdir(bin, { recursive: true });
+  await mkdir(peersDir, { recursive: true });
+  await writeFile(
+    path.join(bin, 'ssh'),
+    '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+    { mode: 0o755 },
+  );
+  saveProfile(peersDir, peer);
+  await writeFile(path.join(root, 'a.txt'), 'ALPHA');
+  await writeFile(path.join(root, 'b.txt'), 'BETA');
+  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, PATH: bin + path.delimiter + process.env.PATH };
+  const child = spawn(
+    'pi',
+    ['-ne', '-e', project, '--no-skills', '--no-session', '--mode', 'rpc', '--model', 'acp/large parallel-peer'],
+    { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+  let stderr = '';
+  child.stderr.on('data', (c) => {
+    stderr += c;
+  });
+  const lines = createInterface({ input: child.stdout });
+  child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Read both files' }) + '\n');
+  let messages;
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.type === 'agent_end') {
+      messages = frame.messages;
+      break;
+    }
+  }
+  assert.ok(messages, stderr);
+  const assistants = messages.filter((m) => m.role === 'assistant');
+  assert.equal(assistants.length, 2, JSON.stringify(assistants));
+  const toolCalls = assistants[0].content.filter((b) => b.type === 'toolCall');
+  assert.equal(toolCalls.length, 2, JSON.stringify(assistants[0]));
+  assert.match(assistants[1].content.map((b) => b.text || '').join(''), /ALPHA\+BETA/);
+});
+
+test('remote-mode caches discovered mode capabilities on disk', posix, async (t) => {
+  const peer = {
+    host: 'mode-cache-host',
+    driver: 'acp',
+    command: process.execPath,
+    args: [fixture],
+    hostname: 'mode-cache-peer',
+    models: [{ id: 'large', name: 'Large' }],
+  };
+  const { root, peersDir, env } = await setupPi(t, [peer]);
+  env.FIXTURE_FEATURES = 'enabled';
+  const sshLog = path.join(root, 'ssh-calls.log');
+  await writeFile(
+    path.join(root, 'bin', 'ssh'),
+    `#!/bin/sh\necho call >> ${JSON.stringify(sshLog)}\nfor arg do command=$arg; done\nexec sh -c "$command"\n`,
+    { mode: 0o755 },
+  );
+  const child = spawn(
+    'pi',
+    ['-ne', '-e', project, '--no-skills', '--mode', 'rpc', '--model', 'acp/large mode-cache-peer'],
+    { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+  const lines = createInterface({ input: child.stdout });
+  let notifications = 0;
+  child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode plan' }) + '\n');
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'notify') {
+      assert.equal(frame.notifyType, 'info', frame.message);
+      notifications++;
+      if (notifications === 1) {
+        child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode default' }) + '\n');
+      } else break;
+    }
+  }
+  assert.equal(notifications, 2);
+  // Discovery ran once on the first /remote-mode; the second used the persisted mode catalog.
+  assert.equal(await readFile(sshLog, 'utf8'), 'call\n');
 });

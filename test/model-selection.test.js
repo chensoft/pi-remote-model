@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 
 const peer = fileURLToPath(new URL('../lib/peer.cjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./model-selection-agent.cjs', import.meta.url));
@@ -45,6 +45,7 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
   };
 }
 
+describe('model selection', { concurrency: 6 }, () => {
 test('returning to a model with a changed context size invalidates its old usage window', async (t) => {
   const peer = await openPeer(t, 'window-on-return');
   for (const expected of [48000, 65536]) {
@@ -205,4 +206,5 @@ test('a default turn detects a change after learning its concrete model', async 
   const error = await peer.next();
   assert.equal(error.type, 'error');
   assert.match(error.message, /requested model "small".*reports "large"/i);
+});
 });
