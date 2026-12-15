@@ -892,3 +892,142 @@ test('remote-mode caches discovered mode capabilities on disk', posix, async (t)
   // Discovery ran once on the first /remote-mode; the second used the persisted mode catalog.
   assert.equal(await readFile(sshLog, 'utf8'), 'call\n');
 });
+
+test('aborting during connection ready cancels immediately without calling onPayload', posix, async (t) => {
+  const peer = {
+    host: 'hang-ready-host',
+    driver: 'acp',
+    command: process.execPath,
+    args: [fixture],
+    hostname: 'hang-peer',
+    models: [{ id: 'large', name: 'Large' }],
+  };
+  const { root, env } = await setupPi(t, [peer]);
+  // Fake ssh hangs before peer.cjs ever emits ready.
+  await writeFile(path.join(root, 'bin', 'ssh'), '#!/bin/sh\nexec cat >/dev/null\n', { mode: 0o755 });
+  const ext = path.join(root, 'abort-ready.mjs');
+  await writeFile(
+    ext,
+    `export default (pi) => {
+      pi.registerCommand('abort-ready', {
+        handler: async (_, ctx) => {
+          const ac = new AbortController();
+          let payloadCalled = false;
+          const started = performance.now();
+          setTimeout(() => ac.abort(new Error('Cancelled while opening')), 150);
+          const stream = ctx.modelRegistry.streamSimple(
+            ctx.model,
+            { messages: [{ role: 'user', content: 'hi', timestamp: Date.now() }] },
+            {
+              signal: ac.signal,
+              onPayload: (p) => {
+                payloadCalled = true;
+                return p;
+              },
+            },
+          );
+          const reply = await stream.result();
+          ctx.ui.notify(JSON.stringify({
+            stopReason: reply.stopReason,
+            elapsed: Math.round(performance.now() - started),
+            payloadCalled,
+          }), 'info');
+        },
+      });
+    };`,
+  );
+  const child = spawn(
+    'pi',
+    ['-ne', '-e', project, '-e', ext, '--no-skills', '--no-session', '--mode', 'rpc', '--model', 'acp/large hang-peer'],
+    { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+  const lines = createInterface({ input: child.stdout });
+  child.stdin.write(JSON.stringify({ type: 'prompt', message: '/abort-ready' }) + '\n');
+  let reported;
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'notify') {
+      reported = JSON.parse(frame.message);
+      break;
+    }
+  }
+  assert.ok(reported);
+  assert.equal(reported.stopReason, 'aborted');
+  assert.equal(reported.payloadCalled, false);
+  assert.ok(reported.elapsed < 3000, 'Expected fast abort during ready(), took ' + reported.elapsed + 'ms');
+});
+
+test('switching thinking to an unmapped level during a tool call restores agent default thinking', async (t) => {
+  const agent = `
+    const http = require('node:http');
+    const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+    let mcpUrl;
+    let thought = 'high';
+    const options = () => [
+      { id: 'model', type: 'select', category: 'model', currentValue: 'm1', options: [{ value: 'm1' }] },
+      { id: 'thought', type: 'select', category: 'thought_level', currentValue: thought, options: [{ value: 'low' }, { value: 'high' }] },
+    ];
+    const mcpCall = () => new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tool_a', arguments: {} } });
+      const req = http.request(mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      }, (res) => {
+        let data = '';
+        res.on('data', (c) => data += c);
+        res.on('end', () => resolve(JSON.parse(data)));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    require('node:readline').createInterface({ input: process.stdin }).on('line', async (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+      } else if (method === 'session/new') {
+        mcpUrl = params.mcpServers[0].url;
+        send({ id, result: { sessionId: 's1', configOptions: options() } });
+      } else if (method === 'session/set_config_option') {
+        if (params.configId === 'thought') thought = params.value;
+        send({ id, result: { configOptions: options() } });
+      } else if (method === 'session/prompt') {
+        await mcpCall();
+        send({
+          method: 'session/update',
+          params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'thought=' + thought } } },
+        });
+        send({ id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `;
+  const peer = await startPeer(t, agent);
+  const ready = await peer.open([
+    { name: 'tool_a', description: 'a', inputSchema: { type: 'object', properties: {} } },
+  ]);
+  assert.equal(ready.type, 'ready');
+  peer.send({ type: 'prompt', model: 'm1', thinking: 'low', prompt: [{ type: 'text', text: 'run' }] });
+  assert.deepEqual(await peer.next(), { type: 'thinking_level', value: 'low' });
+  const tool = await peer.next();
+  assert.equal(tool.type, 'tool');
+  // null signals restoring the agent default thinking level on continuation.
+  peer.send({
+    type: 'result',
+    id: tool.id,
+    thinking: null,
+    result: { isError: false, content: [{ type: 'text', text: 'ok' }] },
+  });
+  const events = [];
+  for (;;) {
+    const frame = await peer.next();
+    events.push(frame);
+    if (frame.type === 'done' || frame.type === 'error') break;
+  }
+  assert.equal(events.at(-1).type, 'done', JSON.stringify(events));
+  assert.ok(events.some((e) => e.type === 'thinking_level' && e.value === 'high'), JSON.stringify(events));
+  assert.ok(events.some((e) => e.type === 'text' && e.text === 'thought=high'), JSON.stringify(events));
+});
