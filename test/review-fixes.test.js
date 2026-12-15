@@ -105,10 +105,7 @@ test('selector options with null names pass catalog validation cleanly', async (
     current: 'high',
     options: [{ value: 'low' }, { value: 'high' }],
   });
-  assert.deepEqual(ready.models[0].mode, {
-    current: 'default',
-    options: [{ value: 'default' }, { value: 'plan', name: 'Plan' }],
-  });
+  assert.equal(ready.models[0].mode, undefined);
 });
 
 test('parameter overrides do not leak across model switches on a reused session', async (t) => {
@@ -694,16 +691,15 @@ test('new session does not inherit CLI model thinking level onto default remote 
   assert.equal(state.thinkingLevel, 'high');
 });
 
-test('toggling mode and thinking reuses the live ACP session without reconnecting', posix, async (t) => {
+test('toggling thinking reuses the live ACP session without reconnecting', posix, async (t) => {
   const thinking = { current: 'high', options: [{ value: 'low' }, { value: 'high' }] };
-  const mode = { current: 'default', options: [{ value: 'default' }, { value: 'plan' }] };
   const peer = {
     host: 'reuse-host',
     driver: 'acp',
     command: process.execPath,
     args: [fixture],
     hostname: 'reuse-peer',
-    models: [{ id: 'large', name: 'Large', thinking, mode }],
+    models: [{ id: 'large', name: 'Large', thinking }],
   };
   const { root, env } = await setupPi(t, [peer]);
   env.FIXTURE_FEATURES = 'enabled';
@@ -726,26 +722,22 @@ test('toggling mode and thinking reuses the live ACP session without reconnectin
   const lines = createInterface({ input: child.stdout });
   const answers = [];
   let step = 0;
-  child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which mode?' }) + '\n');
+  child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which effort?' }) + '\n');
   for await (const line of lines) {
     const frame = JSON.parse(line);
-    if (frame.method === 'notify') {
-      assert.equal(frame.notifyType, 'info', frame.message);
-      child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which mode?' }) + '\n');
-    } else if (frame.type === 'response' && frame.command === 'set_thinking_level') {
+    if (frame.type === 'response' && frame.command === 'set_thinking_level') {
       child.stdin.write(JSON.stringify({ type: 'prompt', message: 'Which effort?' }) + '\n');
     } else if (frame.type === 'agent_end') {
       const reply = frame.messages.at(-1);
       assert.equal(reply.stopReason, 'stop', JSON.stringify(reply));
       answers.push(reply.content.map((b) => b.text || '').join(''));
       step++;
-      if (step === 1) child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode plan' }) + '\n');
-      else if (step === 2) child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode --reset' }) + '\n');
-      else if (step === 3) child.stdin.write(JSON.stringify({ type: 'set_thinking_level', level: 'low' }) + '\n');
+      if (step === 1) child.stdin.write(JSON.stringify({ type: 'set_thinking_level', level: 'low' }) + '\n');
+      else if (step === 2) child.stdin.write(JSON.stringify({ type: 'set_thinking_level', level: 'high' }) + '\n');
       else break;
     }
   }
-  assert.deepEqual(answers, ['default', 'plan', 'default', 'low'], stderr);
+  assert.deepEqual(answers, ['high', 'low', 'high'], stderr);
   assert.equal(await readFile(sessionLog, 'utf8'), 'new\n');
 });
 
@@ -846,51 +838,6 @@ test('parallel MCP tool calls execute in one Pi assistant turn and return togeth
   const toolCalls = assistants[0].content.filter((b) => b.type === 'toolCall');
   assert.equal(toolCalls.length, 2, JSON.stringify(assistants[0]));
   assert.match(assistants[1].content.map((b) => b.text || '').join(''), /ALPHA\+BETA/);
-});
-
-test('remote-mode caches discovered mode capabilities on disk', posix, async (t) => {
-  const peer = {
-    host: 'mode-cache-host',
-    driver: 'acp',
-    command: process.execPath,
-    args: [fixture],
-    hostname: 'mode-cache-peer',
-    models: [{ id: 'large', name: 'Large' }],
-  };
-  const { root, peersDir, env } = await setupPi(t, [peer]);
-  env.FIXTURE_FEATURES = 'enabled';
-  const sshLog = path.join(root, 'ssh-calls.log');
-  await writeFile(
-    path.join(root, 'bin', 'ssh'),
-    `#!/bin/sh\necho call >> ${JSON.stringify(sshLog)}\nfor arg do command=$arg; done\nexec sh -c "$command"\n`,
-    { mode: 0o755 },
-  );
-  const child = spawn(
-    'pi',
-    ['-ne', '-e', project, '--no-skills', '--mode', 'rpc', '--model', 'acp/large mode-cache-peer'],
-    { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] },
-  );
-  const done = once(child, 'close');
-  t.after(async () => {
-    child.stdin.end();
-    await done;
-  });
-  const lines = createInterface({ input: child.stdout });
-  let notifications = 0;
-  child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode plan' }) + '\n');
-  for await (const line of lines) {
-    const frame = JSON.parse(line);
-    if (frame.method === 'notify') {
-      assert.equal(frame.notifyType, 'info', frame.message);
-      notifications++;
-      if (notifications === 1) {
-        child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-mode default' }) + '\n');
-      } else break;
-    }
-  }
-  assert.equal(notifications, 2);
-  // Discovery ran once on the first /remote-mode; the second used the persisted mode catalog.
-  assert.equal(await readFile(sshLog, 'utf8'), 'call\n');
 });
 
 test('aborting during connection ready cancels immediately without calling onPayload', posix, async (t) => {
@@ -1030,4 +977,134 @@ test('switching thinking to an unmapped level during a tool call restores agent 
   assert.equal(events.at(-1).type, 'done', JSON.stringify(events));
   assert.ok(events.some((e) => e.type === 'thinking_level' && e.value === 'high'), JSON.stringify(events));
   assert.ok(events.some((e) => e.type === 'text' && e.text === 'thought=high'), JSON.stringify(events));
+});
+
+test('remote-model prompts for unknown SSH host key via SSH_ASKPASS, rejects decline and changed keys, and supports accept-new fallback', posix, async (t) => {
+  const { root, peersDir, env } = await setupPi(t, []);
+  const fingerprint =
+    "The authenticity of host 'newbox (192.0.2.10)' can't be established.\n" +
+    'ED25519 key fingerprint is: SHA256:FakeFingerprintForTest123.\n' +
+    'Are you sure you want to continue connecting (yes/no/[fingerprint])? ';
+  const modeFile = path.join(root, 'ssh-mode.txt');
+  const trustedFile = path.join(root, 'known-hosts.txt');
+  await writeFile(
+    path.join(root, 'bin', 'ssh'),
+    `#!/bin/sh
+mode=$(cat ${JSON.stringify(modeFile)} 2>/dev/null || echo askpass)
+batch=0
+accept_new=0
+for arg do
+  [ "$arg" = "BatchMode=yes" ] && batch=1
+  [ "$arg" = "StrictHostKeyChecking=accept-new" ] && accept_new=1
+  command=$arg
+done
+if [ ! -f ${JSON.stringify(trustedFile)} ]; then
+  if [ "$mode" = "changed" ]; then
+    printf '%s\n' '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
+    printf '%s\n' '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2
+    printf '%s\n' '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  fi
+  if [ "$accept_new" = "1" ]; then
+    echo trusted > ${JSON.stringify(trustedFile)}
+  elif [ "$batch" = "1" ]; then
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  elif [ "$mode" = "no-askpass" ]; then
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  elif [ -n "$SSH_ASKPASS" ]; then
+    ans=$("$SSH_ASKPASS" ${JSON.stringify(fingerprint)})
+    if [ "$ans" = "yes" ]; then
+      echo trusted > ${JSON.stringify(trustedFile)}
+    else
+      printf '%s\n' 'Host key verification failed.' >&2
+      exit 255
+    fi
+  else
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  fi
+fi
+exec sh -c "$command"
+`,
+    { mode: 0o755 },
+  );
+
+  const runWizard = async ({ sshMode, confirmTrust }) => {
+    await writeFile(modeFile, sshMode);
+    await rm(trustedFile, { force: true });
+    const child = spawn('pi', ['-ne', '-e', project, '--no-skills', '--no-session', '--mode', 'rpc'], {
+      cwd: root,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const done = once(child, 'close');
+    const seenConfirms = [];
+    const notices = [];
+    const lines = createInterface({ input: child.stdout });
+    child.stdin.write(JSON.stringify({ type: 'prompt', message: '/remote-model' }) + '\n');
+    try {
+      for await (const line of lines) {
+        const frame = JSON.parse(line);
+        if (frame.type !== 'extension_ui_request') continue;
+        if (frame.method === 'select' && frame.title === 'Remote models') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: frame.options[0] }) + '\n');
+        } else if (frame.method === 'select' && frame.title === 'SSH peer') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: frame.options[0] }) + '\n');
+        } else if (frame.method === 'input' && frame.title === 'SSH destination') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: 'newbox' }) + '\n');
+        } else if (frame.method === 'select' && frame.title === 'Remote agent') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: 'Custom ACP agent' }) + '\n');
+        } else if (frame.method === 'input' && frame.title === 'Remote ACP executable') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: process.execPath }) + '\n');
+        } else if (frame.method === 'input' && frame.title.startsWith('Arguments')) {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: JSON.stringify([fixture]) }) + '\n');
+        } else if (frame.method === 'confirm' && frame.title === 'Use this ACP profile?') {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, confirmed: true }) + '\n');
+        } else if (frame.method === 'confirm' && frame.title === 'Trust SSH host key?') {
+          seenConfirms.push(frame.message);
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, confirmed: confirmTrust }) + '\n');
+        } else if (frame.method === 'notify') {
+          notices.push(frame);
+          break;
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await done;
+    }
+    return { seenConfirms, notices };
+  };
+
+  // 1. Changed host key (potential MITM) must never prompt to trust.
+  const changed = await runWizard({ sshMode: 'changed', confirmTrust: true });
+  assert.equal(changed.seenConfirms.length, 0);
+  assert.equal(changed.notices[0].notifyType, 'error');
+  assert.match(changed.notices[0].message, /REMOTE HOST IDENTIFICATION HAS CHANGED/);
+
+  // 2. Declining the host key aborts cleanly without saving a profile.
+  const declined = await runWizard({ sshMode: 'askpass', confirmTrust: false });
+  assert.equal(declined.seenConfirms.length, 1);
+  assert.match(declined.seenConfirms[0], /SHA256:FakeFingerprintForTest123/);
+  assert.equal(declined.notices[0].notifyType, 'info');
+  assert.match(declined.notices[0].message, /not trusted/);
+
+  // 3. Accepting via SSH_ASKPASS shows the fingerprint, trusts the host, and connects.
+  const accepted = await runWizard({ sshMode: 'askpass', confirmTrust: true });
+  assert.equal(accepted.seenConfirms.length, 1);
+  assert.match(accepted.seenConfirms[0], /SHA256:FakeFingerprintForTest123/);
+  assert.equal(accepted.notices[0].notifyType, 'info');
+  assert.match(accepted.notices[0].message, /Connected to /);
+  assert.equal((await readFile(trustedFile, 'utf8')).trim(), 'trusted');
+
+  // 4. Fallback to StrictHostKeyChecking=accept-new after explicit user confirmation when SSH_ASKPASS is ignored.
+  await rm(peersDir, { recursive: true, force: true });
+  const fallback = await runWizard({ sshMode: 'no-askpass', confirmTrust: true });
+  assert.equal(fallback.seenConfirms.length, 1);
+  assert.match(fallback.seenConfirms[0], /Trust this new SSH host key/);
+  assert.equal(fallback.notices[0].notifyType, 'info');
+  assert.match(fallback.notices[0].message, /Connected to /);
+  assert.equal((await readFile(trustedFile, 'utf8')).trim(), 'trusted');
 });

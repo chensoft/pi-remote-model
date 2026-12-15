@@ -89,6 +89,7 @@ async function rpc(setup, initial, handle) {
       const result = await handle(frame, send);
       if (result !== undefined) return result;
     }
+    await done;
     throw new Error('Pi exited before expected response. ' + stderr);
   } finally {
     clearTimeout(timer);
@@ -2208,40 +2209,6 @@ for (const phase of ['initial', 'after-tool']) {
   });
 }
 
-test('unsolicited mode drift stops the prompt before local tools run', posix, async t => {
-  const config = await setup(t);
-  config.env.FIXTURE_FEATURES = '1';
-  config.env.FIXTURE_MODE_DRIFT = '1';
-  const mode = {current: 'default', options: ['default', 'plan'].map(value => ({value}))};
-  saveProfile(config.peers, {...peer, models: [{...peer.models[0], mode}]});
-  await rpc(config, {type: 'prompt', message: '/remote-mode plan'}, (frame, send) => {
-    if (frame.method === 'notify') send({type: 'prompt', message: 'Write the marker'});
-    assert.notEqual(frame.type, 'tool_execution_start');
-    if (frame.type === 'agent_end') {
-      assert.match(frame.messages.at(-1).errorMessage, /changed the requested mode/);
-      return true;
-    }
-  });
-  await assert.rejects(access(path.join(config.root, 'generated.txt')), {code: 'ENOENT'});
-});
-
-test('an effort change cannot silently reset an explicit mode during a tool call', posix, async t => {
-  const config = await changingEffort(t, {});
-  config.env.FIXTURE_RESET_MODE = '1';
-  const mode = {current: 'default', options: ['default', 'plan'].map(value => ({value}))};
-  const [p] = profilesIn(config.peers);
-  saveProfile(config.peers, {...p, models: p.models.map(m => ({...m, mode}))});
-  await rpc(config, {type: 'prompt', message: '/remote-mode plan'}, (frame, send) => {
-    if (frame.method === 'notify') send({type: 'prompt', message: 'Read marker.txt'});
-    if (frame.type === 'agent_end') {
-      const reply = frame.messages.at(-1);
-      assert.equal(reply.stopReason, 'error');
-      assert.match(reply.errorMessage, /changed the requested mode/);
-      return true;
-    }
-  });
-});
-
 test('a withdrawn request drains its completion when an effort change removes an override', posix, async t => {
   const config = await changingEffort(t, {samplingParamsByThinkingLevel: {high: {temperature: 1}}});
   await installWritePolicy(config);
@@ -2460,39 +2427,6 @@ test(
     assert.match(failed.errorMessage, /did not confirm requested thinking level "medium"/);
   },
 );
-
-test('remote mode selection is confirmed before generation and can follow the agent default again', posix, async (t) => {
-  const config = await setup(t);
-  config.env.FIXTURE_FEATURES = 'enabled';
-  const mode = {current: 'default', options: ['default', 'plan'].map((value) => ({value}))};
-  saveProfile(config.peers, {...peer, models: peer.models.map((model) => ({...model, mode}))});
-  async function selectMode(reject) {
-    let first = true;
-    await rpc(config, {type: 'prompt', message: '/remote-mode'}, (frame, send) => {
-      if (frame.method === 'select') {
-        assert.ok(frame.options.includes('plan'));
-        send({type: 'extension_ui_response', id: frame.id, value: 'plan'});
-      } else if (frame.method === 'notify') {
-        assert.equal(frame.notifyType, 'info', frame.message);
-        send({type: 'prompt', message: 'Which mode?'});
-      } else if (frame.type === 'agent_end') {
-        const reply = frame.messages.at(-1);
-        if (reject) {
-          assert.equal(reply.stopReason, 'error');
-          assert.match(reply.errorMessage, /did not confirm mode/);
-          return true;
-        }
-        assert.equal(textOf([reply]), first ? 'plan' : 'default');
-        if (!first) return true;
-        first = false;
-        send({type: 'prompt', message: '/remote-mode --reset'});
-      }
-    });
-  }
-  await selectMode(false);
-  config.env.FIXTURE_REJECT_MODE = '1';
-  await selectMode(true);
-});
 
 test('refresh clamps a withdrawn effort from the active choice', posix, async (t) => {
   const config = await setup(t);

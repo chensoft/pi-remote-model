@@ -39,8 +39,8 @@ async function openPeer(t, scenario, expected = ['small', 'large'], profile = {}
   return {
     next,
     ready,
-    prompt(model = 'large', mode) {
-      send({ type: 'prompt', model, mode, prompt: [{ type: 'text', text: 'Which model?' }] });
+    prompt(model = 'large', thinking) {
+      send({ type: 'prompt', model, thinking, prompt: [{ type: 'text', text: 'Which model?' }] });
     },
   };
 }
@@ -56,9 +56,9 @@ test('returning to a model with a changed context size invalidates its old usage
   }
 });
 
-test('a mode change that withdraws the selected model stops generation', async (t) => {
-  const peer = await openPeer(t, 'mode-removes-model');
-  peer.prompt('large', 'plan');
+test('an effort change that withdraws the selected model stops generation', async (t) => {
+  const peer = await openPeer(t, 'effort-removes-model');
+  peer.prompt('large', 'low');
   const error = await peer.next();
   assert.equal(error.type, 'error');
   assert.match(error.message, /Requested model "large".*no selected model/);

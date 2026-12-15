@@ -9,7 +9,6 @@ import {
   API_PREFIX,
   CHECKPOINT_ENTRY,
   MISSING_PROVIDER,
-  MODE_ENTRY,
   RELOAD_ENTRY,
   SELECTION_ENTRY,
   THINKING_LEVELS,
@@ -72,18 +71,6 @@ export default async function remoteModel(pi) {
     const branch = sessionManager.getBranch();
     if (leafId !== undefined) branchCache = { manager: sessionManager, leafId, branch };
     return branch;
-  }
-
-  function selectedMode(profile, modelId) {
-    const key = profileKey(profile);
-    const savedMode = currentBranch().findLast(
-      (entry) =>
-        entry.type === 'custom' &&
-        entry.customType === MODE_ENTRY &&
-        entry.data?.peer === key &&
-        entry.data.model === modelId,
-    );
-    return savedMode?.data.mode;
   }
 
   const cli = parseArgs(process.argv.slice(2));
@@ -156,10 +143,9 @@ export default async function remoteModel(pi) {
     const stream = (model, context, options) => {
       const route = routes.get(model.id);
       if (!route) throw new Error('Remote model is no longer available: ' + model.id);
-      const mode = selectedMode(route.profile, route.model.id);
       const getCheckpoint = () =>
         currentBranch().findLast((entry) => entry.type === 'custom' && entry.customType === CHECKPOINT_ENTRY)?.data;
-      return turns.stream(route.profile, route.model.id, model, context, options, mode, getCheckpoint);
+      return turns.stream(route.profile, route.model.id, model, context, options, getCheckpoint);
     };
     const peers = new Map([...routes.values()].map(({ profile }) => [profileKey(profile), profile]));
     const auth = {
@@ -1070,9 +1056,6 @@ export default async function remoteModel(pi) {
     dir,
     turns,
     names,
-    findRoute,
-    isRegisteredProfile: (key, profile) => registeredProfiles.get(names.get(key)) === profile,
-    selectedMode,
     applyCatalog,
     removeConnection,
     pickerHint,

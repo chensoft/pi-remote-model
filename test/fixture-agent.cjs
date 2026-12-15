@@ -154,12 +154,6 @@ async function handle(m) {
       }
       break;
     case 'session/set_config_option':
-      if (m.params.configId === 'workflow') {
-        const mode = configOptions.find((o) => o.id === 'workflow');
-        if (!process.env.FIXTURE_REJECT_MODE) mode.currentValue = m.params.value;
-        result = { configOptions };
-        break;
-      }
       if (process.env.FIXTURE_FEATURES && configOptions.some((o) => o.id === m.params.configId && o.category === 'model_config')) {
         const parameter = configOptions.find((o) => o.id === m.params.configId);
         if (parameter.type === 'boolean') {
@@ -181,8 +175,6 @@ async function handle(m) {
           configOptions = configOptions.filter(o => o.id !== 'temperature');
         else if (process.env.FIXTURE_RESET_TEMPERATURE)
           configOptions.find(o => o.id === 'temperature').currentValue = '0.5';
-        if (process.env.FIXTURE_RESET_MODE)
-          configOptions.find(o => o.id === 'workflow').currentValue = 'default';
         result = { configOptions };
         break;
       }
@@ -202,9 +194,8 @@ async function handle(m) {
           sessionUpdate: 'config_option_update', configOptions,
         }}});
       };
-      if (process.env.FIXTURE_MODE_DRIFT || process.env.FIXTURE_TEMPERATURE_DRIFT === 'initial') {
-        if (process.env.FIXTURE_MODE_DRIFT) changeSetting('workflow', 'default');
-        else changeSetting('temperature', '1');
+      if (process.env.FIXTURE_TEMPERATURE_DRIFT === 'initial') {
+        changeSetting('temperature', '1');
         await delay(30);
       }
       if (prompt?.startsWith('Account for ')) {
@@ -217,11 +208,6 @@ async function handle(m) {
           inputTokens: 100, cachedReadTokens: 40, cachedWriteTokens: 20,
           outputTokens: 10, thoughtTokens: 2, totalTokens: 110,
         }};
-        break;
-      }
-      if (prompt === 'Which mode?') {
-        chunk(configOptions.find((o) => o.id === 'workflow').currentValue);
-        result = { stopReason: 'end_turn' };
         break;
       }
       if (process.env.FIXTURE_ROUTED && model === 'small') {

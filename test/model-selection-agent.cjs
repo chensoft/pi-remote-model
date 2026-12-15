@@ -23,9 +23,9 @@ const snapshot = () => [
     id: 'context_size', category: 'model_config', type: 'select', currentValue: windowSize,
     options: [{ value: '32768' }, { value: '65536' }],
   }] : []),
-  ...(scenario === 'mode-removes-model' ? [{
-    id: 'workflow', category: 'mode', type: 'select', currentValue: 'default',
-    options: [{ value: 'default' }, { value: 'plan' }],
+  ...(scenario === 'effort-removes-model' ? [{
+    id: 'effort', category: 'thought_level', type: 'select', currentValue: 'high',
+    options: [{ value: 'low' }, { value: 'high' }],
   }] : []),
 ];
 const notification = (sessionId = 'session') => ({
@@ -129,7 +129,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       current = params.modelId;
       return reply({});
     case 'session/set_config_option': {
-      if (scenario === 'mode-removes-model' && params.configId === 'workflow') {
+      if (scenario === 'effort-removes-model' && params.configId === 'effort') {
         current = 'small';
         return reply({ configOptions: [{ ...snapshot()[1], currentValue: params.value }] });
       }

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -15,6 +17,7 @@ import {
   withNameDb,
 } from '../lib/profiles.js';
 import { sshAliases } from '../lib/ssh-aliases.js';
+import { createHostKeyAskpass, isHostKeyPrompt, isUnknownHostKeyError } from '../lib/ssh-askpass.js';
 import { boundedJsonPreview } from '../lib/ui-progress.js';
 
 const require = createRequire(import.meta.url);
@@ -193,4 +196,157 @@ test('a stalled admission times out, closes the connection and clears its waiter
   assert.equal(await pending, false);
   assert.match(failure.message, /Timed out/);
   assert.equal(request.resolve, undefined);
+});
+
+test('ssh-askpass distinguishes unknown vs changed host keys and bridges host-key prompts safely', async (t) => {
+  assert.equal(isUnknownHostKeyError(new Error('SSH connection ended (255). Host key verification failed.')), true);
+  assert.equal(
+    isUnknownHostKeyError(
+      'SSH connection ended (255). @@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@ Host key verification failed.',
+    ),
+    false,
+  );
+  assert.equal(
+    isUnknownHostKeyError('Host key for buildbox has changed and you have requested strict checking. Host key verification failed.'),
+    false,
+  );
+  assert.equal(
+    isUnknownHostKeyError('Offending ED25519 key in /home/u/.ssh/known_hosts:1\nHost key verification failed.'),
+    false,
+  );
+  assert.equal(
+    isUnknownHostKeyError(
+      'WARNING: REVOKED HOST KEY DETECTED! The ED25519 host key for buildbox is marked as revoked.\nHost key verification failed.',
+    ),
+    false,
+  );
+  assert.equal(
+    isUnknownHostKeyError('POSSIBLE DNS SPOOFING DETECTED!\nHost key verification failed.'),
+    false,
+  );
+  assert.equal(
+    isUnknownHostKeyError(
+      'No ED25519 host key is known for buildbox and you have requested strict checking.\nHost key verification failed.',
+    ),
+    false,
+  );
+  assert.equal(isUnknownHostKeyError('Permission denied (publickey).'), false);
+
+  const samplePrompt =
+    "The authenticity of host 'buildbox (10.0.0.5)' can't be established.\n" +
+    'ED25519 key fingerprint is: SHA256:testfingerprint123.\n' +
+    'Are you sure you want to continue connecting (yes/no/[fingerprint])? ';
+  assert.equal(isHostKeyPrompt(samplePrompt), true);
+  assert.equal(isHostKeyPrompt("The authenticity of host 'buildbox (10.0.0.5)' can't be established."), false);
+  assert.equal(isHostKeyPrompt("user@buildbox's password: "), false);
+  assert.equal(isHostKeyPrompt("Enter passphrase for key '/home/u/.ssh/id_ed25519': "), false);
+
+  const events = [];
+  let accept = true;
+  const bridge = await createHostKeyAskpass({
+    onPrompt: async (prompt, dialogSignal) => {
+      assert.equal(dialogSignal.aborted, false);
+      events.push(['prompt', prompt]);
+      return accept;
+    },
+    onPromptStart: () => events.push(['start']),
+    onPromptEnd: () => events.push(['end']),
+  });
+  t.after(() => bridge.close());
+
+  // Unauthorized request is rejected.
+  const badAuth = await fetch(bridge.env.PI_REMOTE_ASKPASS_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer wrong' },
+    body: JSON.stringify({ prompt: samplePrompt }),
+  });
+  assert.equal(badAuth.status, 403);
+
+  // Non-host-key prompt is rejected even with valid auth.
+  const badPrompt = await fetch(bridge.env.PI_REMOTE_ASKPASS_URL, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + bridge.env.PI_REMOTE_ASKPASS_TOKEN,
+    },
+    body: JSON.stringify({ prompt: "user@buildbox's password: " }),
+  });
+  assert.equal(badPrompt.status, 403);
+
+  const runHelper = (prompt, extraEnv = {}) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(bridge.env.SSH_ASKPASS, [prompt], {
+        env: { ...bridge.env, ...extraEnv },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout }));
+    });
+
+  // Loopback askpass bypasses HTTP_PROXY even when NODE_USE_ENV_PROXY=1 is set.
+  const accepted = await runHelper(samplePrompt, {
+    NODE_USE_ENV_PROXY: '1',
+    HTTP_PROXY: 'http://127.0.0.1:1',
+    http_proxy: 'http://127.0.0.1:1',
+  });
+  assert.deepEqual(accepted, { code: 0, stdout: 'yes\n' });
+  assert.equal(bridge.promptCount, 1);
+  assert.equal(bridge.declined, false);
+
+  accept = false;
+  const declined = await runHelper(samplePrompt);
+  assert.deepEqual(declined, { code: 0, stdout: 'no\n' });
+  assert.equal(bridge.promptCount, 2);
+  assert.equal(bridge.declined, true);
+  assert.deepEqual(events, [
+    ['start'],
+    ['prompt', samplePrompt.trim()],
+    ['end'],
+    ['start'],
+    ['prompt', samplePrompt.trim()],
+    ['end'],
+  ]);
+
+  const askpassDir = path.dirname(bridge.env.SSH_ASKPASS);
+  bridge.close();
+  if (process.platform !== 'win32') assert.equal(existsSync(askpassDir), false);
+
+  // Closing the bridge while a prompt is open aborts its dialogSignal without marking declined.
+  let abortedDuringPrompt = false;
+  let releasePrompt;
+  let dialogStarted;
+  const startedPromise = new Promise((resolve) => {
+    dialogStarted = resolve;
+  });
+  const abortBridge = await createHostKeyAskpass({
+    onPrompt: async (_prompt, dialogSignal) => {
+      dialogSignal.addEventListener('abort', () => {
+        abortedDuringPrompt = true;
+        releasePrompt?.();
+      });
+      dialogStarted();
+      await new Promise((resolve) => {
+        releasePrompt = resolve;
+      });
+      return false;
+    },
+  });
+  t.after(() => abortBridge.close());
+  const inFlight = fetch(abortBridge.env.PI_REMOTE_ASKPASS_URL, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + abortBridge.env.PI_REMOTE_ASKPASS_TOKEN,
+    },
+    body: JSON.stringify({ prompt: samplePrompt }),
+  }).catch(() => {});
+  await startedPromise;
+  abortBridge.close();
+  await inFlight;
+  assert.equal(abortedDuringPrompt, true);
+  assert.equal(abortBridge.declined, false);
 });
