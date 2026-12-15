@@ -1,7 +1,7 @@
 {
   "name": "pi-remote-model",
   "version": "1.2.0",
-  "description": "Run remote coding agents (Claude Code, Codex, Antigravity, ACP) over SSH with tools from your local Pi workspace.",
+  "description": "Run remote coding agents (Pi, Claude Code, Codex, Antigravity, ACP) over SSH with tools from your local Pi workspace.",
   "type": "module",
   "main": "./index.js",
   "author": "Jian Chen",

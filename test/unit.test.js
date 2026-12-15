@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { Connection } from '../lib/connection.js';
 import { getDriver, isValidDriver, listDrivers } from '../lib/drivers/index.js';
@@ -353,14 +354,17 @@ test('ssh-askpass distinguishes unknown vs changed host keys and bridges host-ke
   assert.equal(abortBridge.declined, false);
 });
 
-test('driver registry exposes claude, codex, agy, and acp with expected descriptors', () => {
+test('driver registry exposes pi, claude, codex, agy, and acp with expected descriptors', () => {
   const ids = listDrivers().map((d) => d.id);
-  assert.deepEqual(ids, ['claude', 'codex', 'agy', 'acp']);
+  assert.deepEqual(ids, ['pi', 'claude', 'codex', 'agy', 'acp']);
+  assert.equal(isValidDriver('pi'), true);
   assert.equal(isValidDriver('claude'), true);
   assert.equal(isValidDriver('codex'), true);
   assert.equal(isValidDriver('agy'), true);
   assert.equal(isValidDriver('acp'), true);
   assert.equal(isValidDriver('unknown'), false);
+  assert.equal(getDriver('pi').rebuildOnToolChange, false);
+  assert.equal(getDriver('pi').auth, null);
   assert.equal(getDriver('claude').rebuildOnToolChange, true);
   assert.equal(getDriver('claude').auth.mode, 'auth_code');
   assert.ok(getDriver('claude').auth.allowedOrigins.includes('https://claude.ai'));
@@ -664,4 +668,185 @@ test('claude peer helpers map launch args, auth, models, prompt content, usage, 
     peerHelpers.isAllowedClaudeTool({ tool_name: 'mcp__pi_workspace__read', mcp_server: { name: 'evil' } }, allowed),
     false,
   );
+});
+
+test('pi peer helpers map launch args, models, thinking clamping, prompts, LF framing, and usage', () => {
+  const discArgs = peerHelpers.piLaunchArgs({ args: ['--offline'] }, { discoverOnly: true });
+  assert.ok(discArgs.includes('--mode'));
+  assert.ok(discArgs.includes('rpc'));
+  assert.ok(discArgs.includes('--no-builtin-tools'));
+  assert.ok(discArgs.includes('--no-extensions'));
+  assert.ok(discArgs.includes('--no-mcp'));
+  assert.ok(discArgs.includes('--no-skills'));
+  assert.ok(discArgs.includes('--no-prompt-templates'));
+  assert.ok(discArgs.includes('--no-themes'));
+  assert.ok(discArgs.includes('--no-context-files'));
+  assert.ok(discArgs.includes('--no-approve'));
+  assert.ok(discArgs.includes('--no-session'));
+  assert.equal(discArgs.at(-1), '--offline');
+
+  const forkArgs = peerHelpers.piLaunchArgs(
+    {},
+    {
+      forkFrom: '01a279b7-3173-712f-b183-e680f8ecaf02',
+      sessionDir: '/tmp/sess',
+      bridgeExtension: '/tmp/ext.mjs',
+    },
+  );
+  assert.ok(forkArgs.includes('-e'));
+  assert.ok(forkArgs.includes('/tmp/ext.mjs'));
+  assert.equal(forkArgs[forkArgs.indexOf('--session-dir') + 1], '/tmp/sess');
+  assert.equal(forkArgs[forkArgs.indexOf('--fork') + 1], '01a279b7-3173-712f-b183-e680f8ecaf02');
+
+  // Flag-shaped forkFrom must be rejected to prevent CLI option injection.
+  const injected = peerHelpers.piLaunchArgs({}, { forkFrom: '--tools=bash', sessionDir: '/tmp/sess' });
+  assert.equal(injected.some((a) => a.startsWith('--fork')), false);
+  assert.equal(injected.includes('--tools=bash'), false);
+
+  assert.deepEqual(peerHelpers.splitPiModelId('openrouter/anthropic/claude-sonnet-4'), {
+    provider: 'openrouter',
+    modelId: 'anthropic/claude-sonnet-4',
+  });
+  assert.equal(peerHelpers.splitPiModelId('no-slash'), undefined);
+
+  const thinkModel = peerHelpers.mapPiModel({
+    provider: 'anthropic',
+    id: 'claude-sonnet-4',
+    name: 'Claude Sonnet 4',
+    reasoning: true,
+    input: ['text', 'image'],
+    contextWindow: 200000,
+    maxTokens: 16384,
+  });
+  assert.equal(thinkModel.id, 'anthropic/claude-sonnet-4');
+  assert.equal(thinkModel.name, 'Claude Sonnet 4');
+  assert.equal(thinkModel.image, true);
+  assert.equal(thinkModel.contextWindow, 200000);
+  assert.equal(thinkModel.maxTokens, 16384);
+  assert.equal(thinkModel.thinking.current, 'medium');
+  assert.ok(thinkModel.thinking.options.some((o) => o.value === 'xhigh'));
+
+  const plainModel = peerHelpers.mapPiModel({
+    provider: 'ollama',
+    id: 'qwen3',
+    name: 'Qwen 3',
+    reasoning: false,
+    input: ['text'],
+  });
+  assert.equal(plainModel.id, 'ollama/qwen3');
+  assert.equal(plainModel.image, false);
+  assert.equal(plainModel.thinking, undefined);
+
+  assert.equal(peerHelpers.clampPiThinkingLevel('xhigh', ['off', 'minimal', 'low', 'medium', 'high']), 'high');
+  assert.equal(peerHelpers.clampPiThinkingLevel('low', ['off', 'minimal', 'low', 'medium', 'high']), 'low');
+  // Unsorted levels still pick the lowest recognized level when requested is below all options.
+  assert.equal(peerHelpers.clampPiThinkingLevel('off', ['high', 'low']), 'low');
+
+  assert.deepEqual(
+    peerHelpers.mapPiPromptInput([
+      { type: 'text', text: 'first' },
+      { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+      { type: 'text', text: 'second' },
+    ]),
+    {
+      message: 'first\nsecond',
+      images: [{ type: 'image', data: 'AAAA', mimeType: 'image/png' }],
+    },
+  );
+
+  // Strict LF-only reader must not split on U+2028/U+2029 inside JSON strings.
+  const stream = new PassThrough();
+  const lines = [];
+  peerHelpers.attachLfLineReader(stream, (line) => lines.push(line));
+  stream.write('{"text":"a\u2028b\u2029c"}\r\n{"n":2}\n');
+  stream.end();
+  assert.deepEqual(lines, ['{"text":"a\u2028b\u2029c"}', '{"n":2}']);
+
+  assert.deepEqual(
+    peerHelpers.mapPiUsage([
+      {
+        usage: {
+          input: 100,
+          cacheRead: 20,
+          cacheWrite: 10,
+          output: 40,
+          reasoning: 15,
+          totalTokens: 170,
+          cost: { total: 0.012, totalFromProvider: true },
+        },
+      },
+      {
+        usage: {
+          input: 50,
+          cacheRead: 30,
+          cacheWrite: 0,
+          output: 20,
+          reasoning: 5,
+          totalTokens: 100,
+          cost: { total: 0.008, totalFromProvider: true },
+        },
+      },
+    ]),
+    {
+      usage: {
+        inputTokens: 150,
+        cachedReadTokens: 50,
+        cachedWriteTokens: 10,
+        outputTokens: 60,
+        thoughtTokens: 20,
+        totalTokens: 270,
+      },
+      cost: 0.02,
+    },
+  );
+
+  // Separate reasoning > output keeps totalTokens consistent with turn.js separate-cache math.
+  assert.deepEqual(
+    peerHelpers.mapPiUsage([
+      {
+        usage: {
+          input: 100,
+          cacheRead: 20,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 50,
+          totalTokens: 170,
+        },
+      },
+    ]),
+    {
+      usage: {
+        inputTokens: 100,
+        cachedReadTokens: 20,
+        cachedWriteTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 50,
+        totalTokens: 170,
+      },
+      cost: undefined,
+    },
+  );
+});
+
+test('resolvePiSessionDir rejects symlink parent directories without creating targets through them', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-sessdir-sym-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateBase = path.join(dir, 'state');
+  const outside = path.join(dir, 'outside');
+  const fallback = path.join(dir, 'fallback');
+  await mkdir(stateBase, { recursive: true });
+  await mkdir(outside, { recursive: true });
+  await mkdir(fallback, { recursive: true });
+  await symlink(outside, path.join(stateBase, 'pi-remote-model'));
+
+  const prev = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateBase;
+  try {
+    const resolved = peerHelpers.resolvePiSessionDir(fallback);
+    assert.equal(resolved, path.join(fallback, 'pi-sessions'));
+    assert.equal(existsSync(path.join(outside, 'pi-sessions')), false);
+  } finally {
+    if (prev === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prev;
+  }
 });
