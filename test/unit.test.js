@@ -353,13 +353,18 @@ test('ssh-askpass distinguishes unknown vs changed host keys and bridges host-ke
   assert.equal(abortBridge.declined, false);
 });
 
-test('driver registry exposes codex, agy, and acp with expected descriptors', () => {
+test('driver registry exposes claude, codex, agy, and acp with expected descriptors', () => {
   const ids = listDrivers().map((d) => d.id);
-  assert.deepEqual(ids, ['codex', 'agy', 'acp']);
+  assert.deepEqual(ids, ['claude', 'codex', 'agy', 'acp']);
+  assert.equal(isValidDriver('claude'), true);
   assert.equal(isValidDriver('codex'), true);
   assert.equal(isValidDriver('agy'), true);
   assert.equal(isValidDriver('acp'), true);
   assert.equal(isValidDriver('unknown'), false);
+  assert.equal(getDriver('claude').rebuildOnToolChange, true);
+  assert.equal(getDriver('claude').auth.mode, 'auth_code');
+  assert.ok(getDriver('claude').auth.allowedOrigins.includes('https://claude.ai'));
+  assert.ok(getDriver('claude').auth.allowedOrigins.includes('https://platform.claude.com'));
   assert.equal(getDriver('codex').rebuildOnToolChange, true);
   assert.equal(getDriver('codex').auth.mode, 'device_code');
   assert.equal(getDriver('agy').auth.mode, 'auth_code');
@@ -487,5 +492,176 @@ test('codex peer helpers map models, dynamic tools, inputs, tool results, and to
   assert.equal(
     peerHelpers.mapTokenUsage({ inputTokens: 10, totalTokens: 10 }, { inputTokens: 20, totalTokens: 20 }),
     undefined,
+  );
+});
+
+test('claude peer helpers map launch args, auth, models, prompt content, usage, context window, and tool permissions', () => {
+  assert.deepEqual(peerHelpers.claudeLaunchArgs({}, { login: true }), ['auth', 'login']);
+
+  const discArgs = peerHelpers.claudeLaunchArgs({ args: ['--extra'] }, { discoverOnly: true });
+  assert.ok(discArgs.includes('--output-format'));
+  assert.ok(discArgs.includes('--tools='));
+  assert.ok(discArgs.includes('--strict-mcp-config'));
+  assert.ok(discArgs.includes('--setting-sources='));
+  assert.ok(discArgs.includes('--disable-slash-commands'));
+  assert.ok(discArgs.includes('--no-chrome'));
+  assert.ok(discArgs.includes('--permission-prompt-tool=stdio'));
+  assert.ok(discArgs.includes('--no-session-persistence'));
+  assert.equal(discArgs.at(-1), '--extra');
+
+  const forkArgs = peerHelpers.claudeLaunchArgs({}, { forkFrom: 'sess-parent', sessionId: 'sess-fork' });
+  assert.ok(forkArgs.includes('--resume=sess-parent'));
+  assert.ok(forkArgs.includes('--fork-session'));
+  assert.ok(forkArgs.includes('--session-id=sess-fork'));
+
+  // Flag-shaped forkFrom must be rejected to prevent CLI option injection.
+  const injectedArgs = peerHelpers.claudeLaunchArgs(
+    {},
+    { forkFrom: '--dangerously-skip-permissions', sessionId: 'sess-safe' },
+  );
+  assert.equal(injectedArgs.some((a) => a.startsWith('--resume')), false);
+  assert.equal(injectedArgs.includes('--fork-session'), false);
+  assert.equal(injectedArgs.includes('--dangerously-skip-permissions'), false);
+  assert.ok(injectedArgs.includes('--session-id=sess-safe'));
+
+  assert.equal(peerHelpers.isSafeSessionId('550e8400-e29b-41d4-a716-446655440000'), true);
+  assert.equal(peerHelpers.isSafeSessionId('--tools=default'), false);
+  assert.equal(peerHelpers.isSafeSessionId('-r'), false);
+  assert.equal(peerHelpers.isSafeSessionId('bad id'), false);
+
+  const sessArgs = peerHelpers.claudeLaunchArgs({}, { sessionId: 'sess-new' });
+  assert.ok(sessArgs.includes('--session-id=sess-new'));
+
+  const longToolName = 'x'.repeat(50);
+  const aliased = peerHelpers.aliasClaudeTools([
+    { name: 'read', description: 'Read file', inputSchema: { type: 'object', properties: {} } },
+    { name: 'pi_tool_1', description: 'Existing reserved name' },
+    { name: 'fs.read', description: 'Dotted tool' },
+    { name: longToolName, description: 'Overlong tool', inputSchema: { properties: { a: { type: 'string' } } } },
+  ]);
+  assert.deepEqual(
+    aliased.list.map((t) => t.name),
+    ['read', 'pi_tool_1', 'pi_tool_2', 'pi_tool_3'],
+  );
+  assert.equal(aliased.aliases.get('pi_tool_2'), 'fs.read');
+  assert.equal(aliased.aliases.get('pi_tool_3'), longToolName);
+  assert.deepEqual(aliased.list[1].inputSchema, { type: 'object', properties: {} });
+  assert.equal(aliased.list[3].inputSchema.type, 'object');
+
+  assert.equal(
+    peerHelpers.extractClaudeLoginUrl(
+      '\x1b[32mVisit:\x1b[0m \x1b]8;;https://claude.ai/oauth/authorize?x=1\x07https://claude.ai/oauth/authorize?x=1\x1b]8;;\x07.',
+    ),
+    'https://claude.ai/oauth/authorize?x=1',
+  );
+  assert.equal(
+    peerHelpers.extractClaudeLoginUrl('https://evil.example/oauth/authorize?x=1'),
+    undefined,
+  );
+  assert.equal(
+    peerHelpers.extractClaudeLoginUrl('https://user:pass@claude.ai/oauth/authorize?x=1'),
+    undefined,
+  );
+
+  assert.equal(peerHelpers.isClaudeAuthenticated({ tokenSource: 'none', apiProvider: 'firstParty' }), false);
+  assert.equal(
+    peerHelpers.isClaudeAuthenticated({ apiKeySource: 'none', tokenSource: 'none', apiProvider: 'firstParty' }),
+    false,
+  );
+  assert.equal(peerHelpers.isClaudeAuthenticated({ apiKeySource: 'ANTHROPIC_API_KEY', apiProvider: 'firstParty' }), true);
+  assert.equal(peerHelpers.isClaudeAuthenticated({ email: 'dev@example.com', apiProvider: 'firstParty' }), true);
+  assert.equal(peerHelpers.isClaudeAuthenticated({ apiProvider: 'bedrock' }), true);
+  assert.equal(peerHelpers.isClaudeAuthenticated({ apiProvider: 'vertex' }), true);
+
+  const model = peerHelpers.mapClaudeModel({
+    value: 'sonnet',
+    displayName: 'Sonnet',
+    supportsThinkingOff: true,
+    supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+  });
+  assert.deepEqual(model, {
+    id: 'sonnet',
+    name: 'Sonnet',
+    image: true,
+    thinking: {
+      current: 'high',
+      options: [
+        { value: 'off', name: 'off' },
+        { value: 'low', name: 'low' },
+        { value: 'medium', name: 'medium' },
+        { value: 'high', name: 'high' },
+        { value: 'max', name: 'max' },
+      ],
+    },
+  });
+
+  assert.deepEqual(
+    peerHelpers.mapClaudePromptContent([
+      { type: 'text', text: 'inspect' },
+      { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+    ]),
+    [
+      { type: 'text', text: 'inspect' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+    ],
+  );
+
+  assert.deepEqual(
+    peerHelpers.mapClaudeUsage({
+      input_tokens: 100,
+      cache_read_input_tokens: 50,
+      cache_creation_input_tokens: 25,
+      output_tokens: 75,
+      output_tokens_details: { thinking_tokens: 30 },
+    }),
+    {
+      inputTokens: 100,
+      cachedReadTokens: 50,
+      cachedWriteTokens: 25,
+      outputTokens: 75,
+      thoughtTokens: 30,
+      totalTokens: 250,
+    },
+  );
+
+  assert.equal(
+    peerHelpers.extractContextWindow({ 'claude-sonnet-5-5': { contextWindow: 200000 } }, 'claude-sonnet-5-5'),
+    200000,
+  );
+  assert.equal(
+    peerHelpers.extractContextWindow(
+      {
+        'claude-haiku-helper': { contextWindow: 100000 },
+        'claude-opus-5-5': { contextWindow: 1000000 },
+      },
+      'claude-opus-5-5',
+      'default',
+    ),
+    1000000,
+  );
+  // Ambiguous multi-model usage with no matching key must not persist an arbitrary model's window.
+  assert.equal(
+    peerHelpers.extractContextWindow(
+      {
+        'claude-haiku-helper': { contextWindow: 100000 },
+        'claude-sonnet-helper': { contextWindow: 200000 },
+      },
+      'default',
+      'default',
+    ),
+    undefined,
+  );
+
+  const allowed = new Set(['read', 'write']);
+  assert.equal(
+    peerHelpers.isAllowedClaudeTool({ tool_name: 'mcp__pi_workspace__read', mcp_server: { name: 'pi_workspace' } }, allowed),
+    true,
+  );
+  assert.equal(peerHelpers.isAllowedClaudeTool({ tool_name: 'Bash' }, allowed), false);
+  assert.equal(peerHelpers.isAllowedClaudeTool({ tool_name: 'mcp__other__read' }, allowed), false);
+  assert.equal(peerHelpers.isAllowedClaudeTool({ tool_name: 'mcp__pi_workspace__exec' }, allowed), false);
+  assert.equal(
+    peerHelpers.isAllowedClaudeTool({ tool_name: 'mcp__pi_workspace__read', mcp_server: { name: 'evil' } }, allowed),
+    false,
   );
 });

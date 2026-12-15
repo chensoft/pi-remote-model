@@ -1,5 +1,6 @@
 # Own the job handle in this supervisor alone. Assigning the supervisor first puts
 # every subsequently launched agent process in the job from its first instruction.
+param([string]$LaunchFile = (Join-Path $PSScriptRoot 'windows-launch.json'))
 $ErrorActionPreference = 'Stop'
 try {
     Add-Type -TypeDefinition @'
@@ -39,7 +40,7 @@ public static class AgentJob {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint timeout);
 
-    public static int WaitForAgent(Process agent, IntPtr peerHandle) {
+    public static int WaitForAgent(Process agent, IntPtr peerHandle, string markerPath) {
         // Use a private stdout pipe so this supervisor's own handle cannot mask ACP EOF.
         var copy = agent.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
         using (var copied = ((IAsyncResult)copy).AsyncWaitHandle) {
@@ -55,7 +56,7 @@ public static class AgentJob {
                 copy.GetAwaiter().GetResult();
                 if (agent.WaitForExit(250)) return agent.ExitCode;
                 // Preserve the source of the error without reserving an agent exit code.
-                System.IO.File.WriteAllText("windows-stdout-closed", "");
+                System.IO.File.WriteAllText(string.IsNullOrEmpty(markerPath) ? "windows-stdout-closed" : markerPath, "");
                 return 1;
             }
             throw new Win32Exception();
@@ -76,7 +77,7 @@ public static class AgentJob {
 }
 '@
     [AgentJob]::EncloseSupervisor()
-    $launch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-launch.json')) | ConvertFrom-Json
+    $launch = [IO.File]::ReadAllText($LaunchFile) | ConvertFrom-Json
     $peer = [Diagnostics.Process]::GetProcessById($launch.peerPid)
     $peerHandle = $peer.Handle
     if ($peer.StartTime -gt [Diagnostics.Process]::GetCurrentProcess().StartTime) {
@@ -87,8 +88,9 @@ public static class AgentJob {
     $start.RedirectStandardOutput = $true
     $start.FileName = $launch.command
     $start.Arguments = $launch.arguments
+    if ($launch.workingDirectory) { $start.WorkingDirectory = $launch.workingDirectory }
     $agent = [Diagnostics.Process]::Start($start)
-    exit ([AgentJob]::WaitForAgent($agent, $peerHandle))
+    exit ([AgentJob]::WaitForAgent($agent, $peerHandle, $launch.stdoutClosedMarker))
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
