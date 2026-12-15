@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Connection } from '../lib/connection.js';
+import { getDriver, isValidDriver, listDrivers } from '../lib/drivers/index.js';
 import {
   connectionName,
   driverName,
@@ -30,9 +31,10 @@ test('buildEnv preserves Windows mixed-case Path key and omits empty POSIX PATH 
     'C:\\Users\\dev',
   );
   assert.equal('PATH' in winEnv, false);
-  assert.ok(winEnv.Path.includes('C:\\Windows\\System32'));
-  assert.ok(winEnv.Path.includes('agy'));
-  assert.ok(winEnv.Path.includes('.local'));
+  assert.equal(
+    winEnv.Path,
+    'C:\\Windows\\System32;C:\\Users\\dev\\.local\\bin;C:\\Users\\dev\\AppData\\Local\\agy\\bin',
+  );
 
   const posixEnv = peerHelpers.buildEnv({ PATH: '' }, 'linux', '/home/dev');
   assert.equal(posixEnv.PATH, '/home/dev/.local/bin');
@@ -349,4 +351,141 @@ test('ssh-askpass distinguishes unknown vs changed host keys and bridges host-ke
   await inFlight;
   assert.equal(abortedDuringPrompt, true);
   assert.equal(abortBridge.declined, false);
+});
+
+test('driver registry exposes codex, agy, and acp with expected descriptors', () => {
+  const ids = listDrivers().map((d) => d.id);
+  assert.deepEqual(ids, ['codex', 'agy', 'acp']);
+  assert.equal(isValidDriver('codex'), true);
+  assert.equal(isValidDriver('agy'), true);
+  assert.equal(isValidDriver('acp'), true);
+  assert.equal(isValidDriver('unknown'), false);
+  assert.equal(getDriver('codex').rebuildOnToolChange, true);
+  assert.equal(getDriver('codex').auth.mode, 'device_code');
+  assert.equal(getDriver('agy').auth.mode, 'auth_code');
+  assert.ok(getDriver('codex').auth.allowedOrigins.includes('https://auth.openai.com'));
+  assert.equal(getDriver('acp').auth, null);
+});
+
+test('acpDriver.promptProfile rejects non-array or non-string JSON args before confirmation', async () => {
+  const acp = getDriver('acp');
+  for (const badRaw of ['123', '{}', '["--acp", 42]', '["ok\\u0000bad"]']) {
+    let confirmed = false;
+    const answers = ['/usr/bin/agent', badRaw];
+    await assert.rejects(
+      acp.promptProfile(
+        {
+          input: async () => answers.shift(),
+          confirm: async () => {
+            confirmed = true;
+            return true;
+          },
+        },
+        'buildbox',
+      ),
+      /Arguments must be a JSON array of strings/,
+    );
+    assert.equal(confirmed, false);
+  }
+});
+
+test('codex peer helpers map models, dynamic tools, inputs, tool results, and token usage deltas', () => {
+  const args = peerHelpers.codexLaunchArgs({ args: ['--extra'] });
+  assert.equal(args[0], 'app-server');
+  assert.ok(args.includes('features.shell_tool=false'));
+  assert.ok(args.includes('features.unified_exec=false'));
+  assert.ok(args.includes('web_search="disabled"'));
+  assert.ok(args.includes('approvals_reviewer="user"'));
+  assert.equal(args.at(-1), '--extra');
+
+  const model = peerHelpers.mapCodexModel({
+    id: 'gpt-5-codex',
+    displayName: 'GPT-5 Codex',
+    inputModalities: ['text', 'image'],
+    defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: 'fast' },
+      { reasoningEffort: 'medium', description: 'balanced' },
+      { reasoningEffort: 'high', description: 'deep' },
+    ],
+  });
+  assert.deepEqual(model, {
+    id: 'gpt-5-codex',
+    name: 'GPT-5 Codex',
+    image: true,
+    thinking: {
+      current: 'medium',
+      options: [
+        { value: 'low', name: 'low' },
+        { value: 'medium', name: 'medium' },
+        { value: 'high', name: 'high' },
+      ],
+    },
+  });
+
+  const tools = peerHelpers.mapDynamicTools([
+    { name: 'read', description: 'Read file', inputSchema: { type: 'object', properties: {} } },
+  ]);
+  assert.deepEqual(tools, [
+    {
+      type: 'function',
+      name: 'read',
+      description: 'Read file',
+      inputSchema: { type: 'object', properties: {} },
+    },
+  ]);
+
+  const input = peerHelpers.mapPromptInput([
+    { type: 'text', text: 'hello' },
+    { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+  ]);
+  assert.deepEqual(input, [
+    { type: 'text', text: 'hello', text_elements: [] },
+    { type: 'image', url: 'data:image/png;base64,AAAA' },
+  ]);
+
+  const items = peerHelpers.mapToolContentItems(
+    [
+      { type: 'text', text: 'file content' },
+      { type: 'image', mimeType: 'image/png', data: 'BBBB' },
+    ],
+    'Updated instructions',
+  );
+  assert.deepEqual(items, [
+    { type: 'inputText', text: 'file content' },
+    { type: 'inputImage', imageUrl: 'data:image/png;base64,BBBB' },
+    { type: 'inputText', text: 'Updated instructions' },
+  ]);
+
+  const delta = peerHelpers.mapTokenUsage(
+    {
+      inputTokens: 1200,
+      cachedInputTokens: 300,
+      cacheWriteInputTokens: 50,
+      outputTokens: 400,
+      reasoningOutputTokens: 150,
+      totalTokens: 1600,
+    },
+    {
+      inputTokens: 500,
+      cachedInputTokens: 100,
+      cacheWriteInputTokens: 0,
+      outputTokens: 100,
+      reasoningOutputTokens: 50,
+      totalTokens: 600,
+    },
+  );
+  assert.deepEqual(delta, {
+    inputTokens: 700,
+    cachedReadTokens: 200,
+    cachedWriteTokens: 50,
+    outputTokens: 300,
+    thoughtTokens: 100,
+    totalTokens: 1000,
+  });
+  // Negative delta returns undefined so caller can fall back to last-call breakdown.
+  assert.equal(
+    peerHelpers.mapTokenUsage({ inputTokens: 10, totalTokens: 10 }, { inputTokens: 20, totalTokens: 20 }),
+    undefined,
+  );
 });

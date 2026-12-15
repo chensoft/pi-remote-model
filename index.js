@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { getAgentDir, ModelRuntime, parseArgs, resolveCliModel } from '@earendil-works/pi-coding-agent';
 import { getBuiltinProviders } from '@earendil-works/pi-ai/providers/all';
 import { registerCommands } from './lib/commands.js';
-import { loginAgy } from './lib/connection.js';
+import { loginRemote } from './lib/connection.js';
+import { getDriver } from './lib/drivers/index.js';
 import {
   API_PREFIX,
   CHECKPOINT_ENTRY,
@@ -164,7 +165,7 @@ export default async function remoteModel(pi) {
         return { auth: { apiKey: 'ssh-agent' }, source: 'SSH' };
       },
     };
-    if (peers.values().next().value?.driver === 'agy')
+    if (getDriver(peers.values().next().value?.driver)?.auth)
       auth.login = async (interaction) => {
         let profile = peers.values().next().value;
         if (peers.size > 1) {
@@ -176,9 +177,9 @@ export default async function remoteModel(pi) {
           profile = peers.get(id);
         }
         if (!profile) throw new Error('Sign-in cancelled.');
-        await loginAgy(profile, interaction);
+        await loginRemote(profile, interaction);
         turns.signedIn(profile);
-        // Pi persists one provider credential. The actual Google tokens belong to the selected peer.
+        // Pi persists one provider credential. The actual remote auth tokens belong to the selected peer.
         return { type: 'api_key', key: 'ssh-agent' };
       };
     return {
@@ -228,6 +229,7 @@ export default async function remoteModel(pi) {
       pi.unregisterProvider(provider);
       drivers.delete(driver);
       published.delete(provider);
+      provider = undefined;
     }
     return provider;
   }
@@ -272,7 +274,7 @@ export default async function remoteModel(pi) {
     turns.retireProfiles((peer) => profileKey(peer) === key);
     registeredProfiles.delete(connection);
     names.delete(key);
-    publishDriver(profile.driver);
+    return publishDriver(profile.driver);
   }
 
   async function switchBeforeRemoval(ctx, connection) {
@@ -308,7 +310,10 @@ export default async function remoteModel(pi) {
       }
       throw error;
     }
-    unregister(connection);
+    const remainingProvider = unregister(connection);
+    if (remainingProvider) {
+      await ctx.modelRegistry.refresh({ providers: [remainingProvider], allowNetwork: false });
+    }
     refreshScope(ctx);
     ctx.ui.notify('Connection removed.' + pickerHint(ctx), 'info');
   }
@@ -340,10 +345,13 @@ export default async function remoteModel(pi) {
       }
       saveProfile(dir, checked, expected);
     } catch (error) {
-      if (previous) register(previous, connection);
-      else unregister(connection);
+      const restoredProvider = previous ? register(previous, connection) : unregister(connection);
+      if (restoredProvider) {
+        await ctx.modelRegistry.refresh({ providers: [restoredProvider], allowNetwork: false });
+      }
       if (previous && belongsTo(active, connection) && ctx.model !== active) {
-        if (!(await pi.setModel(active)))
+        const restoredModel = (restoredProvider && ctx.modelRegistry.find(restoredProvider, active.id)) || active;
+        if (!(await pi.setModel(restoredModel)))
           throw new Error(error.message + ' Could not restore the previous model.');
         pi.setThinkingLevel(previousLevel);
       }
@@ -581,9 +589,14 @@ export default async function remoteModel(pi) {
       if (registry.getRegisteredNativeProvider(provider.id) === provider) pi.unregisterProvider(provider.id);
     }
     temporary.length = 0;
-    if (startupProviders.size) {
+    const driversToBind = new Set([
+      ...startupProviders.keys(),
+      ...drivers.keys(),
+      ...[...registeredProfiles.values()].map((p) => p.driver),
+    ]);
+    if (driversToBind.size) {
       withNameDb(dir, (db) => {
-        for (const driver of startupProviders.keys()) publishDriver(driver, db);
+        for (const driver of driversToBind) publishDriver(driver, db);
       });
     }
     // Reload can unregister and re-register the same router. Wait for all
@@ -883,7 +896,9 @@ export default async function remoteModel(pi) {
     const selected = ctx.model;
     const initialLevel = pi.getThinkingLevel();
     const reload = event.reason === 'reload';
-    if (saved.length || reload) await bindDrivers(ctx, reload);
+    if (temporary.length || startupProviders.size || registeredProfiles.size || drivers.size || reload) {
+      await bindDrivers(ctx, reload);
+    }
     const branch = currentBranch();
     const hasHistory = branch.some((e) => e.type === 'message');
     const explicit = event.reason === 'startup' && cli.model;

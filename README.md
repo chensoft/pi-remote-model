@@ -1,6 +1,6 @@
 # pi-remote-model
 
-Run remote **ACP** coding agents over SSH as native [Pi](https://pi.dev) models—while keeping your workspace files, tools, MCP servers, and security policies on your local machine.
+Run remote coding agents (**ACP**, **Codex**, **Antigravity**) over SSH as native [Pi](https://pi.dev) models—while keeping your workspace files, tools, MCP servers, and security policies on your local machine.
 
 - **Zero server setup**: No daemon to install, no ports to expose—everything tunnels over your existing OpenSSH connection.
 - **Native Pi workflow**: Works with `/model`, `/thinking`, local tools, permissions, steering, and session history just like any built-in model.
@@ -27,7 +27,7 @@ In Pi, run:
 ```
 
 1. Choose a host from your `~/.ssh/config` or enter `user@host`.
-2. Select the remote agent driver (**Custom ACP agent** or **Antigravity (`agy`)**).
+2. Select the remote agent driver (**Codex (`codex`)**, **Antigravity (`agy`)**, or **Custom ACP agent**).
 3. If prompted, confirm the SSH host-key fingerprint (saved to `~/.ssh/known_hosts`) and complete sign-in if the agent requires it.
 4. Pick a model from the popup to switch immediately (press `Esc` to keep your current model).
 
@@ -38,7 +38,7 @@ In Pi, run:
 | Machine | Requirements |
 | --- | --- |
 | **Local (Pi)** | Pi `1.9+`, Node.js `22.19+`, OpenSSH client (`ssh`) with key-based auth |
-| **Remote (Agent)** | Node.js `22.19+`, and any **ACP v1** agent with HTTP MCP support (or `agy` `1.5.18+`) |
+| **Remote (Agent)** | Node.js `22.19+`, and **Codex CLI** (`codex`), **Antigravity** (`agy` `1.5.18+`), or any **ACP v1** agent with HTTP MCP support |
 
 Verify SSH key auth works without a password prompt:
 
@@ -55,7 +55,7 @@ ssh buildbox node --version
 | Command | What it does |
 | --- | --- |
 | `/remote-model` | Add a host, switch models on a saved host (**Select model**), refresh its catalog (**Refresh models**), or remove it |
-| `/model` | Switch between local and remote models (shown as `<model> <host> [acp\|agy]`) |
+| `/model` | Switch between local and remote models (shown as `<model> <host> [codex\|agy\|acp]`) |
 | `/thinking` | Set reasoning effort for models that advertise thinking levels |
 
 ---
@@ -67,9 +67,9 @@ Local Pi (workspace, files, shell, MCP tools, policies)
         │
         └── SSH (stdin/stdout, no exposed ports) ──► Temporary peer helper
                                                            │
-                                                     Loopback MCP
+                                               Loopback MCP / Dynamic Tools
                                                            ▼
-                                                   Remote ACP Agent
+                                                     Remote Agent
 ```
 
 - **Local execution**: All tool calls (built-in, extension, and MCP tools—including image outputs) execute locally through Pi's normal tool pipeline and permission policies.
