@@ -138,7 +138,12 @@ test(
     for await (const line of createInterface({ input: child.stdout })) {
       const frame = JSON.parse(line);
       if (frame.method === 'select') {
-        const value = frame.title === 'Remote models' ? frame.options[1] : frame.options[0];
+        const value =
+          frame.title === 'Remote models'
+            ? frame.options[1]
+            : frame.options.includes('Test connection and refresh models')
+              ? 'Test connection and refresh models'
+              : frame.options[0];
         send({ type: 'extension_ui_response', id: frame.id, value });
       } else if (frame.method === 'notify') {
         assert.notEqual(frame.notifyType, 'error', frame.message);

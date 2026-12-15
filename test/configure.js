@@ -18,9 +18,15 @@ export async function configure(flags, options, peer, fixture) {
       if (m.type === 'extension_ui_request') {
         const reply = { type: 'extension_ui_response', id: m.id };
         if (m.method === 'select') {
-          const choice = m.options.find((s) => s.startsWith('Enter hostname') || s === 'Custom ACP agent');
-          assert.ok(choice, 'Unexpected selection: ' + m.title);
-          send({ ...reply, value: choice });
+          if (m.title.startsWith('Select model')) {
+            const pick = m.options.find((s) => s.includes('large'));
+            assert.ok(pick, 'Expected remote model in picker: ' + JSON.stringify(m.options));
+            send({ ...reply, value: pick });
+          } else {
+            const choice = m.options.find((s) => s.startsWith('Enter hostname') || s === 'Custom ACP agent');
+            assert.ok(choice, 'Unexpected selection: ' + m.title);
+            send({ ...reply, value: choice });
+          }
         } else if (m.method === 'input') {
           const value = m.title.includes('destination')
             ? peer.host
@@ -31,7 +37,8 @@ export async function configure(flags, options, peer, fixture) {
         } else if (m.method === 'confirm') send({ ...reply, confirmed: true });
         else if (m.method === 'notify') {
           assert.notEqual(m.notifyType, 'error', m.message);
-          if (m.message.startsWith('Connected to ')) send({ type: 'get_available_models', id: 'models' });
+          if (m.message.startsWith('Connected to ') || m.message.startsWith('Selected '))
+            send({ type: 'get_available_models', id: 'models' });
         }
       } else if (m.type === 'response' && m.id === 'models') {
         assert.ok(

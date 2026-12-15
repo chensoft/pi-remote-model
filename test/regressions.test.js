@@ -1280,9 +1280,13 @@ test('the connection wizard signs in before saving a new agy catalog', posix, as
     if (frame.type !== 'extension_ui_request') return;
     const reply = { type: 'extension_ui_response', id: frame.id };
     if (frame.method === 'select') {
-      const value = frame.options.find((s) => s === 'Add connection…' || s === 'Antigravity (agy)' || s.startsWith('Enter hostname'));
-      assert.ok(value, frame.title);
-      send({ ...reply, value });
+      if (frame.title.startsWith('Select model')) {
+        send({ ...reply, value: undefined });
+      } else {
+        const value = frame.options.find((s) => s === 'Add connection…' || s === 'Antigravity (agy)' || s.startsWith('Enter hostname'));
+        assert.ok(value, frame.title);
+        send({ ...reply, value });
+      }
     } else if (frame.method === 'input') {
       send({ ...reply, value: frame.title.includes('destination') ? 'new-host' : 'fixture-code' });
     } else if (frame.method === 'confirm') {
@@ -2073,7 +2077,12 @@ async function manage(config, select, prompt) {
         send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
       } else if (frame.method === 'notify') {
         notifications.push(frame);
-      } else if (opened && frame.method === 'setStatus' && !frame.statusText?.startsWith('Connecting')) {
+      } else if (
+        opened &&
+        frame.method === 'setStatus' &&
+        !frame.statusText?.startsWith('Connecting') &&
+        !frame.statusText?.startsWith('Select a model')
+      ) {
         send({ type: 'get_state', id: 'state' });
       }
     } else if (frame.id === 'state') {
@@ -2088,7 +2097,12 @@ async function manage(config, select, prompt) {
     }
   });
 }
-const refresh = (frame) => (frame.title === 'Remote models' ? frame.options[1] : frame.options[0]);
+const refresh = (frame) => {
+  if (frame.title === 'Remote models') return frame.options[1];
+  if (frame.title.startsWith('Select model')) return undefined;
+  if (frame.options.includes('Test connection and refresh models')) return 'Test connection and refresh models';
+  return frame.options[0];
+};
 
 async function changingEffort(t, overrides) {
   const config = await setup(t);
@@ -2927,6 +2941,7 @@ for (const action of ['remove', 'refresh']) {
           // The first process has completed discovery. Let the second one commit before it resumes.
           const { notifications } = await manage(concurrent, (menu) => {
             if (menu.title === 'Remote models') return selectPeer(menu);
+            if (menu.title.startsWith('Select model')) return undefined;
             return action === 'remove' ? 'Remove connection' : 'Test connection and refresh models';
           });
           assert.ok(notifications.some((n) => n.notifyType === 'info'));

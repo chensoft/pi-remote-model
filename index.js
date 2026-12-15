@@ -351,7 +351,57 @@ export default async function remoteModel(pi) {
     } finally {
       refreshScope(ctx);
     }
-    return true;
+    return replacement ? 'replaced' : true;
+  }
+
+  async function selectRemoteModel(ctx, profile) {
+    const key = profileKey(profile);
+    const connection = names.get(key);
+    const provider = drivers.get(profile.driver);
+    if (!connection || !provider || !ownsProvider(provider)) return { selected: false, available: false };
+    const entries = [];
+    for (const item of profile.models) {
+      const registered = ctx.modelRegistry.find(provider, item.id + ' ' + connection);
+      if (isRemote(registered)) entries.push({ item, registered });
+    }
+    if (!entries.length) return { selected: false, available: false };
+    const labels = [];
+    const used = new Set();
+    for (const { item, registered } of entries) {
+      const base =
+        item.name && item.name.toLowerCase() !== item.id.toLowerCase()
+          ? item.name + ' (' + item.id + ')'
+          : item.id;
+      const current =
+        ctx.model?.provider === registered.provider &&
+        ctx.model?.id === registered.id &&
+        ctx.model?.api === registered.api;
+      let label = current ? base + ' (current)' : base;
+      if (used.has(label)) {
+        const fallback = item.id + (current ? ' (current)' : '');
+        label = fallback;
+        let suffix = 2;
+        while (used.has(label)) label = fallback + ' [' + suffix++ + ']';
+      }
+      used.add(label);
+      labels.push(label);
+    }
+    const picked = await ctx.ui.select('Select model · ' + connection, labels);
+    if (picked === undefined) return { selected: false, available: true };
+    if (!ownsProvider(provider)) throw new Error('The remote provider changed while selecting a model.');
+    const chosenId = entries[labels.indexOf(picked)].registered.id;
+    const chosen = ctx.modelRegistry.find(provider, chosenId);
+    if (!isRemote(chosen)) throw new Error('The selected remote model is no longer available.');
+    const same =
+      ctx.model?.provider === chosen.provider &&
+      ctx.model?.id === chosen.id &&
+      ctx.model?.api === chosen.api;
+    if (!same && !(await pi.setModel(chosen))) throw new Error('Could not select the remote model.');
+    ctx.ui.notify(
+      (same ? 'Using ' : 'Selected ') + chosen.provider + '/' + chosen.id + '.' + pickerHint(ctx),
+      'info',
+    );
+    return { selected: true, available: true };
   }
 
   // Scope startupRegistry inside a helper so V8 can GC the throwaway ModelRuntime after load.
@@ -1057,6 +1107,7 @@ export default async function remoteModel(pi) {
     turns,
     names,
     applyCatalog,
+    selectRemoteModel,
     removeConnection,
     pickerHint,
   });

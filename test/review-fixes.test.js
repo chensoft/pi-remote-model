@@ -1063,6 +1063,8 @@ exec sh -c "$command"
           child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: JSON.stringify([fixture]) }) + '\n');
         } else if (frame.method === 'confirm' && frame.title === 'Use this ACP profile?') {
           child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, confirmed: true }) + '\n');
+        } else if (frame.method === 'select' && frame.title.startsWith('Select model')) {
+          child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, value: undefined }) + '\n');
         } else if (frame.method === 'confirm' && frame.title === 'Trust SSH host key?') {
           seenConfirms.push(frame.message);
           child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: frame.id, confirmed: confirmTrust }) + '\n');
@@ -1107,4 +1109,86 @@ exec sh -c "$command"
   assert.equal(fallback.notices[0].notifyType, 'info');
   assert.match(fallback.notices[0].message, /Connected to /);
   assert.equal((await readFile(trustedFile, 'utf8')).trim(), 'trusted');
+});
+
+test('remote-model opens a model selector after adding, selecting, or refreshing a peer', posix, async (t) => {
+  const { root, env } = await setupPi(t, []);
+  const child = spawn('pi', ['-ne', '-e', project, '--no-skills', '--no-session', '--mode', 'rpc'], {
+    cwd: root,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+  const lines = createInterface({ input: child.stdout });
+  const send = (msg) => child.stdin.write(JSON.stringify(msg) + '\n');
+
+  let phase = 'add';
+  const pickerTitles = [];
+  const notices = [];
+  const states = [];
+  send({ type: 'prompt', message: '/remote-model' });
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.type === 'extension_ui_request') {
+      if (frame.method === 'select') {
+        let value;
+        if (frame.title === 'Remote models') {
+          value = phase === 'add' ? frame.options[0] : frame.options[1];
+        } else if (frame.title === 'SSH peer') {
+          value = frame.options[0];
+        } else if (frame.title === 'Remote agent') {
+          value = 'Custom ACP agent';
+        } else if (frame.options.includes('Select model')) {
+          value = phase === 'pick' ? 'Select model' : 'Test connection and refresh models';
+        } else if (frame.title.startsWith('Select model')) {
+          pickerTitles.push([phase, frame.title, frame.options]);
+          if (phase === 'add') value = frame.options.find((o) => o.includes('small'));
+          else if (phase === 'pick') value = frame.options.find((o) => o.includes('large'));
+          else value = undefined;
+        }
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'input') {
+        const value = frame.title.includes('destination')
+          ? 'picker-box'
+          : frame.title.includes('executable')
+            ? process.execPath
+            : JSON.stringify([fixture]);
+        send({ type: 'extension_ui_response', id: frame.id, value });
+      } else if (frame.method === 'confirm') {
+        send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+      } else if (frame.method === 'notify') {
+        notices.push([phase, frame.notifyType, frame.message]);
+        send({ type: 'get_state', id: 'state-' + phase });
+      }
+    } else if (frame.type === 'response' && frame.id?.startsWith('state-')) {
+      states.push([phase, frame.data.model?.provider, frame.data.model?.id]);
+      if (phase === 'add') {
+        phase = 'pick';
+        send({ type: 'prompt', message: '/remote-model' });
+      } else if (phase === 'pick') {
+        phase = 'refresh';
+        send({ type: 'prompt', message: '/remote-model' });
+      } else {
+        break;
+      }
+    }
+  }
+
+  assert.equal(pickerTitles.length, 3);
+  // After adding, picking 'small' switched Pi's active model directly.
+  assert.equal(states[0][1], 'acp');
+  assert.match(states[0][2], /^small /);
+  // Selecting 'Select model' on the saved peer marked 'small' as current and switched to 'large'.
+  assert.ok(pickerTitles[1][2].some((o) => o.includes('small') && o.includes('(current)')));
+  assert.equal(states[1][1], 'acp');
+  assert.match(states[1][2], /^large /);
+  // Refreshing opened the model picker again; pressing Esc kept 'large' active and notified Connected.
+  assert.ok(pickerTitles[2][2].some((o) => o.includes('large') && o.includes('(current)')));
+  assert.equal(states[2][1], 'acp');
+  assert.match(states[2][2], /^large /);
+  assert.match(notices[2][2], /^Connected to /);
 });
