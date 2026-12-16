@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.0]
+
+- Add native **Pi** (`pi --mode rpc`) driver with full model discovery (`get_available_models`), thinking-level clamping (`set_thinking_level`), local tool bridging via a loopback HTTP extension (`pi-remote-bridge.mjs` over `node:http` with per-session Bearer auth, dynamic tool hot-reload, parallel tool execution, rich text/image results, and cancellation), mid-turn steering (`steer`), checkpoint session forking (`--session-dir` / `--fork`), multi-step usage + USD cost accounting, and strict remote isolation (`--no-builtin-tools --no-extensions -e <bridge> --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve`).
+- Enforce strict LF-only JSONL framing across the SSH peer transport (`lib/connection.js`, `lib/peer/runtime.cjs`) with `\u2028`/`\u2029` escaping and explicit stream resume after bootstrap, plus symlink/ownership hardening for private session and working directories.
+- Update `README.md` and package metadata for remote Pi support.
+
 ## [1.2.0]
 
 - Add native **Claude Code** (`claude` `stream-json` bidirectional control protocol) driver with model discovery, reasoning effort and thinking-off switching (`apply_flag_settings` / `set_max_thinking_tokens`), in-process `pi_workspace` SDK MCP local tool execution (including parallel calls, image results, tool-name aliasing, and cancellation), chained checkpoint session forking (`--resume` / `--fork-session`) with a stable private working directory, `claude auth login` OAuth sign-in, and defense-in-depth isolation (`--tools=`, `--strict-mcp-config`, `--setting-sources=`, `--disable-slash-commands`, `--no-chrome`, `--permission-prompt-tool=stdio`).
