@@ -58,7 +58,7 @@ export default async function remoteModel(pi) {
   const drivers = new Map();
   const published = new Map();
   const aliases = new Map();
-  let sessionManager, liveRegistry, intended;
+  let sessionManager, liveRegistry, intended, activeUi;
   let branchCache;
   let sessionActive = false;
   let sessionGen = 0;
@@ -122,6 +122,20 @@ export default async function remoteModel(pi) {
     }
   }
 
+  function hostKeyConfirmer(host) {
+    if (!activeUi || typeof activeUi.confirm !== 'function') return undefined;
+    return async (prompt, dialogSignal) => {
+      const ui = activeUi;
+      if (!ui || typeof ui.confirm !== 'function') return false;
+      ui.setStatus?.('remote-model', 'Confirm SSH host key for ' + host + '…');
+      try {
+        return Boolean(await ui.confirm('Trust SSH host key?', prompt, { signal: dialogSignal }));
+      } finally {
+        if (activeUi === ui) ui.setStatus?.('remote-model', undefined);
+      }
+    };
+  }
+
   function makeProvider(provider, routes) {
     const api = apiFor(provider);
     const models = Array.from(routes, ([id, { profile, model }]) => {
@@ -146,7 +160,9 @@ export default async function remoteModel(pi) {
       if (!route) throw new Error('Remote model is no longer available: ' + model.id);
       const getCheckpoint = () =>
         currentBranch().findLast((entry) => entry.type === 'custom' && entry.customType === CHECKPOINT_ENTRY)?.data;
-      return turns.stream(route.profile, route.model.id, model, context, options, getCheckpoint);
+      return turns.stream(route.profile, route.model.id, model, context, options, getCheckpoint, {
+        confirmHostKey: hostKeyConfirmer(route.profile.host),
+      });
     };
     const peers = new Map([...routes.values()].map(({ profile }) => [profileKey(profile), profile]));
     const auth = {
@@ -177,7 +193,10 @@ export default async function remoteModel(pi) {
           profile = peers.get(id);
         }
         if (!profile) throw new Error('Sign-in cancelled.');
-        await loginRemote(profile, interaction);
+        await loginRemote(profile, {
+          ...interaction,
+          confirmHostKey: hostKeyConfirmer(profile.host),
+        });
         turns.signedIn(profile);
         // Pi persists one provider credential. The actual remote auth tokens belong to the selected peer.
         return { type: 'api_key', key: 'ssh-agent' };
@@ -840,6 +859,7 @@ export default async function remoteModel(pi) {
   let ready = Promise.withResolvers();
   let rebinding;
   async function reconcileDrivers(ctx) {
+    if (ctx) activeUi = ctx.hasUI ? ctx.ui : undefined;
     while (!ready.settled) await ready.promise;
     // An RPC prompt can arrive during resources_discover, after the new
     // provider is published but before the active selection is restored.
@@ -892,6 +912,7 @@ export default async function remoteModel(pi) {
     sessionManager = ctx.sessionManager;
     branchCache = undefined;
     liveRegistry = ctx.modelRegistry;
+    activeUi = ctx.hasUI ? ctx.ui : undefined;
     turns.workspaceCwd = ctx.cwd;
     const selected = ctx.model;
     const initialLevel = pi.getThinkingLevel();
@@ -983,6 +1004,7 @@ export default async function remoteModel(pi) {
     return { action: 'handled' };
   });
   pi.on('model_select', ({ model, previousModel, source }, ctx) => {
+    if (ctx) activeUi = ctx.hasUI ? ctx.ui : undefined;
     if (!isUnavailable(model)) clearPlaceholder();
     rememberSelection(model, source !== 'restore');
     prepareSelection(model, ctx);
@@ -1032,6 +1054,7 @@ export default async function remoteModel(pi) {
       sessionActive = false;
       sessionGen++;
       intended = undefined;
+      activeUi = undefined;
       branchCache = undefined;
       turns.closeAll();
       clearPlaceholder();
