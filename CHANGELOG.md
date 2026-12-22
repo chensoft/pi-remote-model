@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.1]
+
+- Prompt interactively to trust unknown SSH host keys during active chat turns and remote sign-in (reusing the `SSH_ASKPASS` / `accept-new` flow from `/remote-model`) and automatically retry the turn once trusted.
+- Automatically reconnect once when a reused idle or pre-warmed SSH connection drops before producing output (preserving checkpoint fork continuity when available).
+- Replace raw `SSH connection ended (255)` errors with actionable diagnostics including the destination host and next steps for changed/revoked/unknown host keys (`ssh-keygen -R <host>`), authentication failures, unreachable hosts, and connection resets.
+
 ## [1.3.0]
 
 - Add native **Pi** (`pi --mode rpc`) driver with full model discovery (`get_available_models`), thinking-level clamping (`set_thinking_level`), local tool bridging via a loopback HTTP extension (`pi-remote-bridge.mjs` over `node:http` with per-session Bearer auth, dynamic tool hot-reload, parallel tool execution, rich text/image results, and cancellation), mid-turn steering (`steer`), checkpoint session forking (`--session-dir` / `--fork`), multi-step usage + USD cost accounting, and strict remote isolation (`--no-builtin-tools --no-extensions -e <bridge> --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve`).

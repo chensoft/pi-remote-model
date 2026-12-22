@@ -1192,3 +1192,202 @@ test('remote-model opens a model selector after adding, selecting, or refreshing
   assert.match(states[2][2], /^large /);
   assert.match(notices[2][2], /^Connected to /);
 });
+
+test('chat turn prompts for unknown SSH host key, retries automatically on trust, and reports changed host key cleanly', posix, async (t) => {
+  const peer = {
+    host: 'alice@turnbox',
+    driver: 'acp',
+    command: process.execPath,
+    args: [fixture],
+    hostname: 'turnbox-peer',
+    models: [{ id: 'large', name: 'Large Model' }],
+  };
+  const { root, env } = await setupPi(t, [peer]);
+  const fingerprint =
+    "The authenticity of host 'turnbox (192.0.2.20)' can't be established.\n" +
+    'ED25519 key fingerprint is: SHA256:TurnBoxFingerprint456.\n' +
+    'Are you sure you want to continue connecting (yes/no/[fingerprint])? ';
+  const modeFile = path.join(root, 'ssh-mode.txt');
+  const trustedFile = path.join(root, 'known-hosts.txt');
+  await writeFile(
+    path.join(root, 'bin', 'ssh'),
+    `#!/bin/sh
+mode=$(cat ${JSON.stringify(modeFile)} 2>/dev/null || echo askpass)
+batch=0
+for arg do
+  [ "$arg" = "BatchMode=yes" ] && batch=1
+  command=$arg
+done
+if [ ! -f ${JSON.stringify(trustedFile)} ]; then
+  if [ "$mode" = "changed" ]; then
+    printf '%s\n' '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
+    printf '%s\n' '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2
+    printf '%s\n' '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  fi
+  if [ "$batch" = "1" ]; then
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  elif [ -n "$SSH_ASKPASS" ]; then
+    ans=$("$SSH_ASKPASS" ${JSON.stringify(fingerprint)})
+    if [ "$ans" = "yes" ]; then
+      echo trusted > ${JSON.stringify(trustedFile)}
+    else
+      printf '%s\n' 'Host key verification failed.' >&2
+      exit 255
+    fi
+  else
+    printf '%s\n' 'Host key verification failed.' >&2
+    exit 255
+  fi
+fi
+exec sh -c "$command"
+`,
+    { mode: 0o755 },
+  );
+
+  const runTurn = async (mode) => {
+    await writeFile(modeFile, mode);
+    await rm(trustedFile, { force: true });
+    const child = spawn('pi', ['-ne', '-e', project, '--no-skills', '--no-session', '--mode', 'rpc'], {
+      cwd: root,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const done = once(child, 'close');
+    const seenConfirms = [];
+    let lastAssistant;
+    const lines = createInterface({ input: child.stdout });
+    const send = (msg) => child.stdin.write(JSON.stringify(msg) + '\n');
+    send({ type: 'prompt', message: 'Hello remote turn' });
+    try {
+      for await (const line of lines) {
+        const frame = JSON.parse(line);
+        if (frame.type === 'extension_ui_request' && frame.method === 'confirm' && frame.title === 'Trust SSH host key?') {
+          seenConfirms.push(frame.message);
+          send({ type: 'extension_ui_response', id: frame.id, confirmed: true });
+        } else if (frame.type === 'agent_end') {
+          lastAssistant = [...(frame.messages || [])].reverse().find((m) => m.role === 'assistant');
+          break;
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await done;
+    }
+    return { seenConfirms, lastAssistant };
+  };
+
+  // 1. Unknown host key during a chat turn prompts once, trusts the key, and completes the turn automatically.
+  const trusted = await runTurn('askpass');
+  assert.equal(trusted.seenConfirms.length, 1);
+  assert.match(trusted.seenConfirms[0], /SHA256:TurnBoxFingerprint456/);
+  assert.equal(trusted.lastAssistant?.stopReason, 'stop');
+  const replyText = (trusted.lastAssistant?.content || [])
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+  assert.ok(replyText.length > 0, 'Expected assistant reply after trusting host key');
+  assert.equal((await readFile(trustedFile, 'utf8')).trim(), 'trusted');
+
+  // 2. Changed host key never prompts to trust and returns an actionable ssh-keygen -R message.
+  const changed = await runTurn('changed');
+  assert.equal(changed.seenConfirms.length, 0);
+  assert.equal(changed.lastAssistant?.stopReason, 'error');
+  assert.match(changed.lastAssistant?.errorMessage || '', /REMOTE HOST IDENTIFICATION HAS CHANGED/);
+  assert.match(changed.lastAssistant?.errorMessage || '', /ssh-keygen -R turnbox/);
+});
+
+test('stale idle SSH connection reconnects automatically once before returning output', posix, async (t) => {
+  const peer = {
+    host: 'stalebox',
+    driver: 'acp',
+    command: process.execPath,
+    args: [fixture],
+    hostname: 'stalebox-peer',
+    models: [{ id: 'large', name: 'Large Model' }],
+  };
+  const { root, env } = await setupPi(t, [peer]);
+  const countFile = path.join(root, 'ssh-count.txt');
+  const dropNextFile = path.join(root, 'drop-idle.txt');
+  // Wrapper passes frames to the peer, except once drop-idle.txt exists, the first SSH connection
+  // exits 255 with Broken pipe as soon as the next prompt arrives — simulating a stale idle socket.
+  const sshProxy = path.join(root, 'bin', 'ssh-proxy.cjs');
+  await writeFile(
+    sshProxy,
+    `const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const countFile = ${JSON.stringify(countFile)};
+const dropFile = ${JSON.stringify(dropNextFile)};
+const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
+fs.writeFileSync(countFile, String(n));
+const command = process.argv[process.argv.length - 1];
+const child = spawn('sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
+child.stdout.pipe(process.stdout);
+child.stderr.pipe(process.stderr);
+child.on('exit', (code) => process.exit(code ?? 0));
+let buf = '';
+process.stdin.on('data', (chunk) => {
+  const text = chunk.toString('utf8');
+  buf += text;
+  if (n === 1 && fs.existsSync(dropFile) && buf.includes('"type":"prompt"')) {
+    fs.rmSync(dropFile, { force: true });
+    child.kill('SIGKILL');
+    process.stderr.write('client_loop: send disconnect: Broken pipe\\n');
+    process.exit(255);
+  }
+  child.stdin.write(chunk);
+});
+process.stdin.on('end', () => child.stdin.end());
+`,
+  );
+  await writeFile(
+    path.join(root, 'bin', 'ssh'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(sshProxy)} "$@"\n`,
+    { mode: 0o755 },
+  );
+
+  const child = spawn('pi', ['-ne', '-e', project, '--no-skills', '--no-session', '--mode', 'rpc'], {
+    cwd: root,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const done = once(child, 'close');
+  t.after(async () => {
+    child.stdin.end();
+    await done;
+  });
+
+  const lines = createInterface({ input: child.stdout });
+  const send = (msg) => child.stdin.write(JSON.stringify(msg) + '\n');
+  let turn = 1;
+  const results = [];
+  send({ type: 'prompt', message: 'First turn establishes idle connection' });
+  for await (const line of lines) {
+    const frame = JSON.parse(line);
+    if (frame.type !== 'agent_end') continue;
+    const lastAssistant = [...(frame.messages || [])].reverse().find((m) => m.role === 'assistant');
+    results.push({
+      stopReason: lastAssistant?.stopReason,
+      errorMessage: lastAssistant?.errorMessage,
+      text: (lastAssistant?.content || [])
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join(''),
+    });
+    if (turn === 1) {
+      turn = 2;
+      await writeFile(dropNextFile, '1');
+      send({ type: 'prompt', message: 'Second turn hits stale idle socket and auto-reconnects' });
+    } else {
+      break;
+    }
+  }
+
+  assert.equal(results.length, 2);
+  assert.equal(results[0].stopReason, 'stop');
+  assert.equal(results[1].stopReason, 'stop', results[1].errorMessage);
+  assert.ok(results[1].text.length > 0, 'Expected reply after auto-reconnect');
+  assert.equal(Number(await readFile(countFile, 'utf8')), 2);
+});

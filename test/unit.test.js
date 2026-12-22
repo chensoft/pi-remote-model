@@ -19,7 +19,13 @@ import {
   withNameDb,
 } from '../lib/profiles.js';
 import { sshAliases } from '../lib/ssh-aliases.js';
-import { createHostKeyAskpass, isHostKeyPrompt, isUnknownHostKeyError } from '../lib/ssh-askpass.js';
+import {
+  createHostKeyAskpass,
+  formatSshDisconnectError,
+  isHostKeyPrompt,
+  isRetryableSshDisconnect,
+  isUnknownHostKeyError,
+} from '../lib/ssh-askpass.js';
 import { boundedJsonPreview } from '../lib/ui-progress.js';
 
 const require = createRequire(import.meta.url);
@@ -234,6 +240,64 @@ test('ssh-askpass distinguishes unknown vs changed host keys and bridges host-ke
     false,
   );
   assert.equal(isUnknownHostKeyError('Permission denied (publickey).'), false);
+
+  const changedErr = formatSshDisconnectError(
+    'alice@buildbox',
+    255,
+    '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.',
+  );
+  assert.equal(changedErr.code, 'SSH_HOST_KEY_CHANGED');
+  assert.equal(isUnknownHostKeyError(changedErr), false);
+  assert.equal(isRetryableSshDisconnect(changedErr), false);
+  assert.match(changedErr.message, /REMOTE HOST IDENTIFICATION HAS CHANGED/);
+  assert.match(changedErr.message, /ssh-keygen -R buildbox/);
+
+  const unknownErr = formatSshDisconnectError('buildbox', 255, 'Host key verification failed.');
+  assert.equal(unknownErr.code, 'SSH_HOST_KEY_UNKNOWN');
+  assert.equal(isUnknownHostKeyError(unknownErr), true);
+  assert.equal(isRetryableSshDisconnect(unknownErr), false);
+  assert.match(unknownErr.message, /buildbox/);
+  assert.match(unknownErr.message, /\/remote-model/);
+
+  const revokedErr = formatSshDisconnectError(
+    'buildbox',
+    255,
+    'WARNING: REVOKED HOST KEY DETECTED!\nHost key verification failed.',
+  );
+  assert.equal(revokedErr.code, 'SSH_HOST_KEY_REVOKED');
+  assert.equal(isUnknownHostKeyError(revokedErr), false);
+  assert.equal(isRetryableSshDisconnect(revokedErr), false);
+
+  const strictErr = formatSshDisconnectError(
+    'buildbox',
+    255,
+    'No ED25519 host key is known for buildbox and you have requested strict checking.\nHost key verification failed.',
+  );
+  assert.equal(strictErr.code, 'SSH_HOST_KEY_STRICT');
+  assert.equal(isUnknownHostKeyError(strictErr), false);
+  assert.equal(isRetryableSshDisconnect(strictErr), false);
+
+  const authErr = formatSshDisconnectError('alice@buildbox', 255, 'Warning: banner\nPermission denied (publickey).');
+  assert.equal(authErr.code, 'SSH_AUTH_FAILED');
+  assert.equal(isRetryableSshDisconnect(authErr), false);
+  assert.match(authErr.message, /Permission denied \(publickey\)/);
+
+  const unreachableErr = formatSshDisconnectError('buildbox', 255, 'ssh: connect to host buildbox port 22: Connection refused');
+  assert.equal(unreachableErr.code, 'SSH_UNREACHABLE');
+  assert.equal(isRetryableSshDisconnect(unreachableErr), true);
+  assert.match(unreachableErr.message, /Could not reach SSH host "buildbox"/);
+
+  const droppedErr = formatSshDisconnectError('buildbox', 255, 'client_loop: send disconnect: Broken pipe');
+  assert.equal(droppedErr.code, 'SSH_DISCONNECTED');
+  assert.equal(isRetryableSshDisconnect(droppedErr), true);
+  assert.match(droppedErr.message, /interrupted/);
+
+  const eofErr = formatSshDisconnectError('buildbox', null, '');
+  assert.equal(isRetryableSshDisconnect(eofErr), true);
+  assert.match(eofErr.message, /SSH protocol output closed/);
+
+  assert.equal(isRetryableSshDisconnect(Object.assign(new Error('login needed'), { code: 'AUTH_REQUIRED' })), false);
+  assert.equal(isRetryableSshDisconnect(new Error('plain error')), false);
 
   const samplePrompt =
     "The authenticity of host 'buildbox (10.0.0.5)' can't be established.\n" +
