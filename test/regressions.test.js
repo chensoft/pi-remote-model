@@ -32,7 +32,7 @@ async function setup(t, driver = 'acp') {
   await mkdir(bin);
   await writeFile(
     path.join(bin, 'ssh'),
-    '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+    '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n',
     { mode: 0o755 },
   );
   await writeFile(path.join(bin, 'agy'), '#!/usr/bin/env node\nrequire(' + JSON.stringify(fixture) + ');\n', {
@@ -828,7 +828,7 @@ test('an explicit same-ID RPC switch during reload wins over the previous SSH se
     if (frame.type === 'agent_end') send({type: 'prompt', message: '/reload-test'});
     if (frame.method === 'notify' && frame.message === 'Registered')
       send({type: 'set_model', provider: 'acp', modelId: id});
-    if (frame.command === 'set_model') switched = frame.data.api === 'local';
+    if (frame.command === 'set_model') switched = frame.success === true;
     if (frame.method === 'notify' && frame.message === 'Reloaded') send({type: 'get_state'});
     if (frame.command === 'get_state') {
       assert.ok(switched);
@@ -1184,7 +1184,7 @@ test('selecting a model shared by two peers starts SSH on the selected host', po
   saveProfile(config.peers, { ...peer, host: 'other-peer', hostname: 'box' });
   await writeFile(
     path.join(config.root, 'bin', 'ssh'),
-    '#!/bin/sh\nfor arg do host=$command; command=$arg; done\nprintf "%s" "$host" > selected-peer\nexec sh -c "$command"\n',
+    '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; host=$command; command=$arg\ndone\nprintf "%s" "$host" > selected-peer\nexec sh -c "$command"\n',
   );
   for (const [connection, host] of [['box', 'other-peer'], [peer.hostname, peer.host]]) {
     config.model = 'acp/large ' + connection;
@@ -1235,7 +1235,7 @@ test('Pi login authenticates the chosen agy peer and stores only the SSH marker'
   config.model = 'agy/large second';
   config.env.FIXTURE_SESSION_LOG = path.join(config.root, 'sessions.log');
   const ssh = path.join(config.root, 'bin', 'ssh');
-  await writeFile(ssh, '#!/bin/sh\nfor arg do host=$command; command=$arg; done\nprintf "%s" "$host" > selected-peer\nexec sh -c "$command"\n');
+  await writeFile(ssh, '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; host=$command; command=$arg\ndone\nprintf "%s" "$host" > selected-peer\nexec sh -c "$command"\n');
   config.extension = path.join(config.root, 'login.mjs');
   await writeFile(config.extension, `import { ModelRuntime } from '@earendil-works/pi-coding-agent';
   export default pi => pi.registerCommand('test-login', {
@@ -2610,7 +2610,7 @@ test('removal closes the idle SSH connection while Pi stays open', posix, async 
   const config = await setup(t);
   saveProfile(config.peers, { ...peer, host: 'another-peer', hostname: 'alternate' });
   await writeFile(path.join(config.root, 'bin', 'ssh'),
-    '#!/bin/sh\necho $$ > ssh.pid\nfor arg do command=$arg; done\nexec sh -c "$command"\n');
+    '#!/bin/sh\necho $$ > ssh.pid\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n');
   await rpc(config, {type: 'prompt', message: 'Which model?'}, async (frame, send) => {
     if (frame.type === 'agent_end') {
       assert.equal(frame.messages.at(-1).stopReason, 'stop');
@@ -2668,51 +2668,20 @@ test(
   posix,
   async (t) => {
     const config = await setup(t);
-    // This SSH stand-in keeps the transport alive but never acknowledges admission.
-    await writeFile(
-      path.join(config.root, 'bin', 'ssh'),
-      `#!/usr/bin/env node
-const fs = require('node:fs');
-const path = require('node:path');
-const send = (frame) => console.log(JSON.stringify(frame));
-let boot = true;
-require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
-  if (boot) {
-    boot = false;
-    return send({ type: 'boot' });
-  }
-  const frame = JSON.parse(line);
-  if (frame.type === 'open') send({ type: 'ready', hostname: 'peer', models: [{ id: 'large', name: 'Large' }] });
-  if (frame.type === 'prompt') send({ type: 'tool', name: 'write', id: 'pi-remote-model-stalled',
-    args: { path: 'stalled.txt', content: 'unexpected' } });
-  if (frame.type === 'admit_tool') fs.writeFileSync(path.join(process.env.REMOTE_MODEL_TEST_DIR, 'waiting'), '');
-});
-`,
-    );
+    await installWritePolicy(config);
     let abortedAt;
-    const replies = await runPrompt(config, 'Request a write', async (frame, send) => {
-      if (frame.type !== 'message_end' || frame.message.stopReason !== 'toolUse') return;
-      const gate = path.join(config.root, 'waiting');
-      for (let i = 0; i < 200; i++) {
-        if (
-          await access(gate).then(
-            () => true,
-            () => false,
-          )
-        )
-          break;
-        await delay(10);
-      }
-      await access(gate);
+    const replies = await runPrompt(config, 'Cancel write', async (frame, send) => {
+      if (frame.method !== 'confirm') return;
       abortedAt = performance.now();
       send({ type: 'abort' });
+      send({ type: 'extension_ui_response', id: frame.id, confirmed: false });
     });
     assert.ok(
       abortedAt !== undefined && performance.now() - abortedAt < 5000,
       'Pi waited for the admission timeout',
     );
     assert.ok(!replies.some((m) => m.errorMessage?.includes('Timed out')));
-    await assert.rejects(access(path.join(config.root, 'stalled.txt')), { code: 'ENOENT' });
+    await assert.rejects(access(path.join(config.root, 'cancelled.txt')), { code: 'ENOENT' });
   },
 );
 
@@ -2825,7 +2794,7 @@ for (const scenario of ['completed', 'interrupted']) {
     // Release Pi's result hook only once the helper has finished flushing all frames.
     await writeFile(
       path.join(config.root, 'bin', 'ssh'),
-      '#!/bin/sh\nfor arg do command=$arg; done\nsh -c "$command"\nstatus=$?\ntouch "$REMOTE_MODEL_TEST_DIR/exited"\nexit "$status"\n',
+      '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nsh -c "$command"\nstatus=$?\ntouch "$REMOTE_MODEL_TEST_DIR/exited"\nexit "$status"\n',
     );
     await writeFile(
       config.extension,

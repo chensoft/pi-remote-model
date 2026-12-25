@@ -34,7 +34,7 @@ test(
       await mkdir(bin);
       await writeFile(
         path.join(bin, 'ssh'),
-        '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+        '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n',
         { mode: 0o755 },
       );
       const originalPath = process.env.PATH;

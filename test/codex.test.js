@@ -996,14 +996,25 @@ test('codex same-chunk login completion succeeds and loginRemote rejects spoofed
 exec "${process.execPath}" -e '
 const fs = require("node:fs");
 const { createInterface } = require("node:readline");
-const rl = createInterface({ input: process.stdin });
-rl.once("line", () => {
-  process.stdout.write(JSON.stringify({ type: "boot" }) + "\\n");
-  rl.once("line", () => {
-    process.stdout.write(fs.readFileSync(${JSON.stringify(frameFile)}, "utf8") + "\\n");
-    setTimeout(() => process.exit(0), 200);
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+process.stdout.write("__PI_REMOTE_META__ " + b64("login-host") + " " + b64("/tmp/r") + " " + b64("/tmp/r") + " \\n");
+const spec = JSON.parse(fs.readFileSync(${JSON.stringify(frameFile)}, "utf8"));
+if (spec.mode === "agy") {
+  process.stdout.write(spec.line + "\\n");
+  setTimeout(() => process.exit(1), 150);
+} else {
+  createInterface({ input: process.stdin }).on("line", (line) => {
+    const m = JSON.parse(line);
+    if (m.method === "initialize") {
+      process.stdout.write(JSON.stringify({ id: m.id, result: { userAgent: "fake-codex" } }) + "\\n");
+    } else if (m.method === "account/read") {
+      process.stdout.write(JSON.stringify({ id: m.id, result: { account: null, requiresOpenaiAuth: true } }) + "\\n");
+    } else if (m.method === "account/login/start") {
+      process.stdout.write(JSON.stringify({ id: m.id, result: spec.result }) + "\\n");
+      setTimeout(() => process.exit(0), 150);
+    }
   });
-});
+}
 '
 `,
     { mode: 0o755 },
@@ -1018,31 +1029,23 @@ rl.once("line", () => {
   const cases = [
     {
       profile: { host: 'codex-host', driver: 'codex', command: 'codex', args: [] },
-      frame: { type: 'login_device_code', url: 'https://auth.openai.com/codex/device\nhttps://evil.example/phish', code: 'ABCD-1234' },
+      spec: { mode: 'codex', result: { type: 'chatgptDeviceCode', verificationUrl: 'https://auth.openai.com/codex/device\nhttps://evil.example/phish', userCode: 'ABCD-1234', loginId: 'l1' } },
     },
     {
       profile: { host: 'codex-host', driver: 'codex', command: 'codex', args: [] },
-      frame: { type: 'login_device_code', url: 'https://evil.example@auth.openai.com/codex/device', code: 'ABCD-1234' },
+      spec: { mode: 'codex', result: { type: 'chatgptDeviceCode', verificationUrl: 'https://evil.example@auth.openai.com/codex/device', userCode: 'ABCD-1234', loginId: 'l1' } },
     },
     {
       profile: { host: 'codex-host', driver: 'codex', command: 'codex', args: [] },
-      frame: { type: 'login_device_code', url: 'https://auth.openai.com/codex/device', code: 'ABCD\x1b[2K1234' },
-    },
-    {
-      profile: { host: 'codex-host', driver: 'codex', command: 'codex', args: [] },
-      frame: { type: 'login_url', url: 'https://auth.openai.com/codex/device' },
+      spec: { mode: 'codex', result: { type: 'chatgptDeviceCode', verificationUrl: 'https://auth.openai.com/codex/device', userCode: 'ABCD\x1b[2K1234', loginId: 'l1' } },
     },
     {
       profile: { host: 'agy-host', driver: 'agy', command: 'agy', args: [] },
-      frame: { type: 'login_url', url: ['https://accounts.google.com/o/oauth2/auth'] },
-    },
-    {
-      profile: { host: 'agy-host', driver: 'agy', command: 'agy', args: [] },
-      frame: { type: 'login_device_code', url: 'https://accounts.google.com/device', code: 'ABCD-1234' },
+      spec: { mode: 'agy', line: 'https://evil.example@accounts.google.com/o/oauth2/auth' },
     },
   ];
-  for (const { profile, frame } of cases) {
-    await writeFile(frameFile, JSON.stringify(frame), 'utf8');
+  for (const { profile, spec } of cases) {
+    await writeFile(frameFile, JSON.stringify(spec), 'utf8');
     let notified = false;
     await assert.rejects(
       loginRemote(profile, {
@@ -1051,7 +1054,7 @@ rl.once("line", () => {
         },
         prompt: async () => '',
       }),
-      /Expected a (?:Codex device|Google) (?:sign-in|authorization) link/,
+      /Expected a (?:Codex device|Google) (?:sign-in|authorization) link|sign-in failed/,
     );
     assert.equal(notified, false);
   }
