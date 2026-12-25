@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0]
+
+- **Zero remote Node.js dependency**: run all 5 peer adapters (`pi`, `claude`, `codex`, `agy`, `acp`) locally in-process over a shell-agnostic `ssh` + `bash` transport (`lib/ssh-host.js`), compatible with `fish`, `zsh`, `bash`, `sh`, `tcsh`, and macOS Bash 3.2—remote hosts now only require `sshd`, `bash`, and the target agent CLI.
+- Use OpenSSH `-R 127.0.0.1:0:127.0.0.1:<localPort>` reverse port forwarding (with `ExitOnForwardFailure=yes` and `LogLevel=INFO`) only for HTTP-bridged drivers (`acp`, `agy`, `pi`), keeping `codex` and `claude` on pure SSH stdio; upgrade the remote Pi bridge extension to load live workspace config via authenticated `GET /config` over the tunnel.
+- Improve remote sign-in URL delivery in `/remote-model` (`lib/auth-ui.js`): automatically copy unbroken single-line OAuth URLs to the clipboard (`clip.exe` first on WSL, `pbcopy`/`clip`/`wl-copy`/`xclip`/`xsel`, plus OSC 52), save an auto-cleaned `0600` single-line URL file, never open a local browser, and give clear remote-host login instructions.
+- Stamp `message.timestamp` right on prompt/tool-result dispatch (`lib/turn.js`) so TTFT metrics exclude SSH connection and session initialization time.
+- Add `test/no-remote-node.test.js` verifying all 5 drivers under real `fish` with a poisoned remote `node` shim, plus `SSH_FORWARD_FAILED` diagnostics and unit tests for `deliverAuthLink`.
+
 ## [1.3.1]
 
 - Prompt interactively to trust unknown SSH host keys during active chat turns and remote sign-in (reusing the `SSH_ASKPASS` / `accept-new` flow from `/remote-model`) and automatically retry the turn once trusted.
