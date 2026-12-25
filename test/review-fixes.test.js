@@ -374,7 +374,7 @@ async function setupPi(t, peersConfig) {
   await mkdir(peersDir, { recursive: true });
   await writeFile(
     path.join(bin, 'ssh'),
-    '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+    '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n',
     { mode: 0o755 },
   );
   for (const p of peersConfig) saveProfile(peersDir, p);
@@ -801,7 +801,7 @@ test('parallel MCP tool calls execute in one Pi assistant turn and return togeth
   await mkdir(peersDir, { recursive: true });
   await writeFile(
     path.join(bin, 'ssh'),
-    '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n',
+    '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n',
     { mode: 0o755 },
   );
   saveProfile(peersDir, peer);
@@ -993,9 +993,13 @@ test('remote-model prompts for unknown SSH host key via SSH_ASKPASS, rejects dec
 mode=$(cat ${JSON.stringify(modeFile)} 2>/dev/null || echo askpass)
 batch=0
 accept_new=0
+prev=
+rport=
 for arg do
+  if [ "$prev" = "-R" ]; then rport=\${arg##*:}; fi
   [ "$arg" = "BatchMode=yes" ] && batch=1
   [ "$arg" = "StrictHostKeyChecking=accept-new" ] && accept_new=1
+  prev=$arg
   command=$arg
 done
 if [ ! -f ${JSON.stringify(trustedFile)} ]; then
@@ -1027,6 +1031,7 @@ if [ ! -f ${JSON.stringify(trustedFile)} ]; then
     exit 255
   fi
 fi
+[ -n "$rport" ] && printf 'Allocated port %s for remote forward to 127.0.0.1:%s\n' "$rport" "$rport" >&2
 exec sh -c "$command"
 `,
     { mode: 0o755 },
@@ -1214,8 +1219,12 @@ test('chat turn prompts for unknown SSH host key, retries automatically on trust
     `#!/bin/sh
 mode=$(cat ${JSON.stringify(modeFile)} 2>/dev/null || echo askpass)
 batch=0
+prev=
+rport=
 for arg do
+  if [ "$prev" = "-R" ]; then rport=\${arg##*:}; fi
   [ "$arg" = "BatchMode=yes" ] && batch=1
+  prev=$arg
   command=$arg
 done
 if [ ! -f ${JSON.stringify(trustedFile)} ]; then
@@ -1242,6 +1251,7 @@ if [ ! -f ${JSON.stringify(trustedFile)} ]; then
     exit 255
   fi
 fi
+[ -n "$rport" ] && printf 'Allocated port %s for remote forward to 127.0.0.1:%s\n' "$rport" "$rport" >&2
 exec sh -c "$command"
 `,
     { mode: 0o755 },
@@ -1322,6 +1332,11 @@ const countFile = ${JSON.stringify(countFile)};
 const dropFile = ${JSON.stringify(dropNextFile)};
 const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1;
 fs.writeFileSync(countFile, String(n));
+const rIdx = process.argv.indexOf('-R');
+if (rIdx >= 0 && process.argv[rIdx + 1]) {
+  const p = process.argv[rIdx + 1].split(':').pop();
+  process.stderr.write('Allocated port ' + p + ' for remote forward to 127.0.0.1:' + p + '\\n');
+}
 const command = process.argv[process.argv.length - 1];
 const child = spawn('sh', ['-c', command], { stdio: ['pipe', 'pipe', 'pipe'] });
 child.stdout.pipe(process.stdout);
@@ -1330,12 +1345,16 @@ child.on('exit', (code) => process.exit(code ?? 0));
 let buf = '';
 process.stdin.on('data', (chunk) => {
   const text = chunk.toString('utf8');
-  buf += text;
-  if (n === 1 && fs.existsSync(dropFile) && buf.includes('"type":"prompt"')) {
-    fs.rmSync(dropFile, { force: true });
-    child.kill('SIGKILL');
-    process.stderr.write('client_loop: send disconnect: Broken pipe\\n');
-    process.exit(255);
+  if (!fs.existsSync(dropFile)) {
+    buf = '';
+  } else {
+    buf += text;
+    if (n === 1 && buf.includes('"method":"session/prompt"')) {
+      fs.rmSync(dropFile, { force: true });
+      child.kill('SIGKILL');
+      process.stderr.write('client_loop: send disconnect: Broken pipe\\n');
+      process.exit(255);
+    }
   }
   child.stdin.write(chunk);
 });

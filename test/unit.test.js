@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -913,4 +913,96 @@ test('resolvePiSessionDir rejects symlink parent directories without creating ta
     if (prev === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prev;
   }
+});
+
+test('deliverAuthLink copies unbroken OAuth URL via clip.exe first on WSL, saves single-line file, never emits OSC 8, and stays side-effect-free in non-TTY', async () => {
+  const {
+    buildOsc52Sequence,
+    clipboardCandidates,
+    deliverAuthLink,
+  } = await import('../lib/auth-ui.js');
+
+  const longUrl =
+    'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=123&code_challenge=abc&scope=openid';
+
+  // Non-TTY (RPC / tests): plain text only, never touches clipboard/stdout/disk.
+  let sideEffects = 0;
+  const nonTty = deliverAuthLink(
+    { url: longUrl, instructions: 'Sign in to agy on ai.' },
+    {
+      isTTY: false,
+      writeStdout: () => {
+        sideEffects++;
+      },
+      runClipboard: () => {
+        sideEffects++;
+        return true;
+      },
+      saveTempFile: () => {
+        sideEffects++;
+        return undefined;
+      },
+    },
+  );
+  assert.equal(sideEffects, 0);
+  assert.equal(nonTty.copied, false);
+  assert.equal(nonTty.message, 'Sign in to agy on ai.\n' + longUrl);
+
+  // WSL2 (WSLg): clip.exe must be prioritized BEFORE wl-copy/xclip even when WAYLAND_DISPLAY/DISPLAY are set.
+  assert.deepEqual(
+    clipboardCandidates('linux', { WSL_DISTRO_NAME: 'Ubuntu', WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' })[0],
+    ['clip.exe', []],
+  );
+
+  // TTY on WSL: copies unbroken URL via clip.exe, emits OSC 52 under WT_SESSION, writes clean single-line file, never emits OSC 8.
+  const clips = [];
+  const osc = [];
+  const wslRes = deliverAuthLink(
+    { url: longUrl, instructions: 'Open this URL on ai.' },
+    {
+      isTTY: true,
+      platform: 'linux',
+      env: { WSL_DISTRO_NAME: 'Ubuntu', WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0', WT_SESSION: 'wt-1' },
+      runClipboard: (cmd, args, input) => {
+        clips.push([cmd, args, input]);
+        return true;
+      },
+      writeStdout: (seq) => osc.push(seq),
+    },
+  );
+  try {
+    assert.equal(wslRes.copied, true);
+    assert.equal(wslRes.copyMethod, 'native');
+    assert.deepEqual(clips, [['clip.exe', [], longUrl]]);
+    assert.equal(osc.length, 1);
+    assert.equal(osc[0], buildOsc52Sequence(longUrl, { WT_SESSION: 'wt-1' }));
+    assert.ok(wslRes.message.includes('Sign-in URL copied to clipboard'));
+    assert.equal(wslRes.message.includes('\x1b]8;;'), false, 'Must not emit OSC 8 sequences into Pi notify text');
+    assert.ok(wslRes.urlFile && existsSync(wslRes.urlFile));
+    const savedUrl = (await readFile(wslRes.urlFile, 'utf8')).trim();
+    assert.equal(savedUrl, longUrl);
+  } finally {
+    wslRes.cleanup();
+  }
+  assert.equal(existsSync(wslRes.urlFile), false, 'Temp URL file must be deleted on cleanup');
+
+  // Headless Linux over SSH + tmux: OSC 52 tmux passthrough succeeds without spawning any GUI tool.
+  const headlessOsc = [];
+  const headlessRes = deliverAuthLink(
+    { url: longUrl, instructions: 'Open this URL on ai.' },
+    {
+      isTTY: true,
+      platform: 'linux',
+      env: { SSH_CONNECTION: '1 2 3 4', TMUX: '/tmp/tmux' },
+      runClipboard: () => false,
+      writeStdout: (seq) => headlessOsc.push(seq),
+      saveTempFile: () => undefined,
+    },
+  );
+  assert.equal(headlessRes.copied, true);
+  assert.equal(headlessRes.copyMethod, 'osc52');
+  assert.ok(headlessOsc[0].startsWith('\x1bPtmux;\x1b\x1b]52;c;'));
+
+  assert.deepEqual(clipboardCandidates('darwin', {}), [['pbcopy', []]]);
+  assert.deepEqual(clipboardCandidates('win32', {}), [['clip', []]]);
 });

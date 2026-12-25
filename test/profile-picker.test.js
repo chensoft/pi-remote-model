@@ -103,9 +103,11 @@ test(
       models: [{ id: 'old', name: 'Old' }],
     };
     saveProfile(join(dir, 'remote-model', 'peers'), peer);
-    await writeFile(join(root, 'ssh'), '#!/bin/sh\nfor arg do command=$arg; done\nexec sh -c "$command"\n', {
-      mode: 0o755,
-    });
+    await writeFile(
+      join(root, 'ssh'),
+      '#!/bin/sh\nprev=\nfor arg do\n  if [ "$prev" = "-R" ]; then p=${arg##*:}; printf \'Allocated port %s for remote forward to 127.0.0.1:%s\\n\' "$p" "$p" >&2; fi\n  prev=$arg; command=$arg\ndone\nexec sh -c "$command"\n',
+      { mode: 0o755 },
+    );
     const child = spawn(
       'pi',
       [

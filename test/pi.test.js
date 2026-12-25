@@ -694,7 +694,11 @@ test('local Pi /remote-model connects to remote Pi over SSH, selects model, and 
   await writeFile(
     sshBin,
     `#!/bin/sh
-for arg do command=$arg; done
+prev=
+for arg do
+  if [ "$prev" = "-R" ]; then p=\${arg##*:}; printf 'Allocated port %s for remote forward to 127.0.0.1:%s\\n' "$p" "$p" >&2; fi
+  prev=$arg; command=$arg
+done
 export PI_CODING_AGENT_DIR=${JSON.stringify(remote.agentDir)}
 export XDG_STATE_HOME=${JSON.stringify(remote.stateDir)}
 exec sh -c "$command"
@@ -800,7 +804,7 @@ const argv = process.argv.slice(2);
 const mode = process.env.MOCK_PI_MODE || 'normal';
 const extIdx = argv.indexOf('-e');
 const bridgeDir = extIdx >= 0 ? path.dirname(argv[extIdx + 1]) : null;
-const config = bridgeDir ? JSON.parse(fs.readFileSync(path.join(bridgeDir, 'pi-bridge-config.json'), 'utf8')) : null;
+const config = bridgeDir ? JSON.parse(fs.readFileSync(path.join(bridgeDir, 'pi-bridge-auth.json'), 'utf8')) : null;
 const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 
@@ -871,7 +875,9 @@ async function handle(cmd) {
       process.exit(1);
       return;
     }
-    // Check bridge 401/404/403/413 BEFORE turn is even active (403 for out-of-turn tool) and during active turn.
+    // Check bridge GET /config and POST /tool-call security (401/403/404/413).
+    const badCfgAuth = await rawReq(config.configUrl, 'GET', { authorization: 'Bearer wrong' }, []);
+    const okCfg = await rawReq(config.configUrl, 'GET', { authorization: 'Bearer ' + config.token }, []);
     const badPath = await rawReq(config.bridgeUrl.replace('/tool-call', '/other'), 'POST', { authorization: 'Bearer ' + config.token }, ['{}']);
     const badAuth = await rawReq(config.bridgeUrl, 'POST', { authorization: 'Bearer wrong' }, ['{}']);
     const badTool = await rawReq(config.bridgeUrl, 'POST', { authorization: 'Bearer ' + config.token }, [JSON.stringify({ name: 'undeclared', args: {} })]);
@@ -896,7 +902,7 @@ async function handle(cmd) {
     ac.abort();
     await new Promise((r) => setTimeout(r, 40));
 
-    log({ badPath: badPath.status, badAuth: badAuth.status, badTool: badTool.status, oversized: oversized.status, uiCancelled });
+    log({ badCfgAuth: badCfgAuth.status, okCfg: okCfg.status, okCfgTools: JSON.parse(okCfg.body).tools?.length, badPath: badPath.status, badAuth: badAuth.status, badTool: badTool.status, oversized: oversized.status, uiCancelled });
 
     send({
       type: 'message_end',
@@ -938,6 +944,9 @@ async function handle(cmd) {
     assert.equal(text, 'SEC_OK');
     const logText = (await import('node:fs')).readFileSync(logFile, 'utf8').trim();
     const record = JSON.parse(logText.split('\n').at(-1));
+    assert.equal(record.badCfgAuth, 401);
+    assert.equal(record.okCfg, 200);
+    assert.equal(record.okCfgTools, 1);
     assert.equal(record.badPath, 404);
     assert.equal(record.badAuth, 401);
     assert.equal(record.badTool, 403);

@@ -38,12 +38,12 @@ In Pi, run:
 | Machine | Requirements |
 | --- | --- |
 | **Local (Pi)** | Pi `1.9+`, Node.js `22.19+`, OpenSSH client (`ssh`) with key-based auth |
-| **Remote (Agent)** | Node.js `22.19+`, and **Pi** (`pi` `1.9+`), **Claude Code** (`claude`), **Codex CLI** (`codex`), **Antigravity** (`agy` `1.5.18+`), or any **ACP v1** agent with HTTP MCP support |
+| **Remote (Agent)** | OpenSSH server (`sshd`), `bash`, and **Pi** (`pi` `1.9+`), **Claude Code** (`claude`), **Codex CLI** (`codex`), **Antigravity** (`agy` `1.5.18+`), or any **ACP v1** agent with HTTP MCP support (no remote Node.js required) |
 
 Verify SSH key auth works without a password prompt:
 
 ```bash
-ssh buildbox node --version
+ssh buildbox bash --version
 ```
 
 > OpenSSH aliases, custom ports, `IdentityFile`, and `ProxyJump` are all respected automatically.
@@ -63,13 +63,9 @@ ssh buildbox node --version
 ## How It Works
 
 ```text
-Local Pi (workspace, files, shell, MCP tools, policies)
+Local Pi (workspace, files, shell, MCP/bridge servers, protocol adapters)
         │
-        └── SSH (stdin/stdout, no exposed ports) ──► Temporary peer helper
-                                                           │
-                                               MCP / Dynamic Tools
-                                                           ▼
-                                                     Remote Agent
+        └── SSH stdio + optional -R loopback tunnel ──► Remote Agent CLI (bash only, no Node.js)
 ```
 
 - **Local execution**: All tool calls (built-in, extension, and MCP tools—including image outputs) execute locally through Pi's normal tool pipeline and permission policies.

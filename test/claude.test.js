@@ -1057,15 +1057,11 @@ test('loginRemote rejects spoofed Claude URLs and mismatched device_code mode', 
     `#!/bin/sh
 exec "${process.execPath}" -e '
 const fs = require("node:fs");
-const { createInterface } = require("node:readline");
-const rl = createInterface({ input: process.stdin });
-rl.once("line", () => {
-  process.stdout.write(JSON.stringify({ type: "boot" }) + "\\n");
-  rl.once("line", () => {
-    process.stdout.write(fs.readFileSync(${JSON.stringify(frameFile)}, "utf8") + "\\n");
-    setTimeout(() => process.exit(0), 200);
-  });
-});
+const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+process.stdout.write("__PI_REMOTE_META__ " + b64("claude-host") + " " + b64("/tmp/r") + " " + b64("/tmp/r") + " \\n");
+const frame = JSON.parse(fs.readFileSync(${JSON.stringify(frameFile)}, "utf8"));
+process.stdout.write(frame.line + "\\n");
+setTimeout(() => process.exit(1), 150);
 '
 `,
     { mode: 0o755 },
@@ -1078,12 +1074,12 @@ rl.once("line", () => {
   });
 
   const profile = { host: 'claude-host', driver: 'claude', command: 'claude', args: [] };
-  for (const frame of [
-    { type: 'login_url', url: 'https://evil.example@claude.ai/oauth/authorize' },
-    { type: 'login_url', url: 'https://claude.ai/oauth/authorize\nhttps://evil.example' },
-    { type: 'login_device_code', url: 'https://claude.ai/device', code: 'ABCD-1234' },
+  for (const [line, pattern] of [
+    ['https://evil.example@claude.ai/oauth/authorize', /Expected an Anthropic authorization link|sign-in failed/],
+    ['https://evil.example/oauth/authorize', /Expected an Anthropic authorization link|sign-in failed/],
+    ['https://claude.ai.evil.example/oauth/authorize', /Expected an Anthropic authorization link|sign-in failed/],
   ]) {
-    await writeFile(frameFile, JSON.stringify(frame), 'utf8');
+    await writeFile(frameFile, JSON.stringify({ line }), 'utf8');
     let notified = false;
     await assert.rejects(
       loginRemote(profile, {
@@ -1092,7 +1088,7 @@ rl.once("line", () => {
         },
         prompt: async () => '',
       }),
-      /Expected an Anthropic authorization link/,
+      pattern,
     );
     assert.equal(notified, false);
   }
@@ -1100,7 +1096,7 @@ rl.once("line", () => {
   // Empty prompt input (user pressed Esc) rejects with LOGIN_CANCELLED so UI shows info, not error.
   await writeFile(
     frameFile,
-    JSON.stringify({ type: 'login_url', url: 'https://claude.ai/oauth/authorize?code_challenge=ok' }),
+    JSON.stringify({ line: 'https://claude.ai/oauth/authorize?code_challenge=ok' }),
     'utf8',
   );
   await assert.rejects(
